@@ -37,6 +37,13 @@ Design rules and board facts of the RFSoC 4x2 builds; the flow rules are in
   PYNQ's RFSoC4x2 base overlay.
 - MTS: PL_CLK (AN11/AP11) and PL_SYSREF (AP18/AR18) from the LMK04828; DAC
   and ADC tiles 0 and 2 only (MyMTS tile mask 0b0101, reference tile 2).
+- I/Q->I/Q (`V49_MODE iq`, Protocol §12): RX only. `ADC_Mixer_Mode 1` on
+  slice 0 of dual ADC tiles 0 and 2 pairs the tile's two converters: I =
+  `vin<t>_01` on m<t>0, Q = `vin<t>_23` on m<t>1 (the joiners' inputs as
+  before; channel 1 moves from m02/m03 to m00/m01), slices 2, 3 Off without
+  AXIS ports. A DAC I/Q pair on the xczu48dr is blocks 0 and 2 of a tile
+  (`DAC_Data_Type 1` with slice 2 enabled, measured), and only block 0 of
+  DAC tiles 0 and 2 reaches an SMA: the DACs stay I/Q->Real.
 - Implementation strategy per build: `builds.txt` (routing-dominated paths
   in the 322 MHz CMAC domain need Performance_ExtraTimingOpt on this part;
   2ch F16 Performance_Explore).

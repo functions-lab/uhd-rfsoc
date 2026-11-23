@@ -5,7 +5,8 @@
 #
 #   make package                                    repackage the UHD cores (after a source change)
 #   make BOARD=<b> templates [FS=<MS/s>]            the board's run-time-rate templates
-#   make BOARD=<b> bitstream N=<n> [F=<f>] [FS=<MS/s>] [STEP=bd|synth|bit|impl]
+#   make BOARD=<b> iq-templates [FS=<MS/s>]         the same in I/Q->I/Q mode (Protocol §12)
+#   make BOARD=<b> bitstream N=<n> [F=<f>] [FS=<MS/s>] [MODE=iq] [STEP=bd|synth|bit|impl]
 #   make BOARD=<b> ladder [FS=<MS/s>]               every build of boards/<b>/builds.txt
 #   make BOARD=<b> list                             the builds and what is built
 #   make BOARD=<b> clean                            delete the build directory
@@ -19,6 +20,7 @@ BOARD  ?=
 N      ?=
 F      ?=
 FS     ?=
+MODE   ?= real
 STEP   ?= bit
 JOBS   ?= 6
 MAXPAR ?= 2
@@ -30,7 +32,7 @@ OUT    := $(abspath $(BUILD_DIR))
 # what build.tcl / ladder.sh take from the environment
 V49_ENV = V49_VIVADO=$(VIVADO_VERSION) V49_PYNQ=$(PYNQ) V49_OUT=$(OUT)
 
-.PHONY: help package templates bitstream ladder list clean versions check-board check-vivado
+.PHONY: help package templates iq-templates bitstream ladder list clean versions check-board check-vivado
 help:
 	@sed -n '1,/^BOARDS/p' Makefile | grep '^#' | sed 's/^# \{0,1\}//'
 	@echo "boards: $(BOARDS)"
@@ -53,6 +55,8 @@ package: check-vivado
 
 templates: check-board check-vivado
 	$(V49_ENV) KIND=template FS=$(FS) MAXPAR=$(MAXPAR) JOBS=$(JOBS) SKIP_EXISTING=$(SKIP_EXISTING) flow/ladder.sh $(BOARD) $(STEP)
+iq-templates: check-board check-vivado
+	$(V49_ENV) KIND=iq-template FS=$(FS) MAXPAR=$(MAXPAR) JOBS=$(JOBS) SKIP_EXISTING=$(SKIP_EXISTING) flow/ladder.sh $(BOARD) $(STEP)
 ladder: check-board check-vivado
 	$(V49_ENV) KIND= FS=$(FS) MAXPAR=$(MAXPAR) JOBS=$(JOBS) SKIP_EXISTING=$(SKIP_EXISTING) flow/ladder.sh $(BOARD) $(STEP)
 
@@ -62,19 +66,20 @@ bitstream: check-board check-vivado
 	@[ -n "$(N)" ] || { echo "set N= (channel count)"; exit 2; }
 	@mkdir -p $(OUT); pf=$$(mktemp); \
 	$(V49_ENV) V49_PROJ_FILE=$$pf V49_IMPL_STRATEGY="$(STRATEGY)" vivado -mode batch -nojournal -nolog \
-	    -source flow/build.tcl -tclargs $(BOARD) $(N) $(STEP) $(JOBS) "$(F)" "$(FS)"; rc=$$?; \
+	    -source flow/build.tcl -tclargs $(BOARD) $(N) $(STEP) $(JOBS) "$(F)" "$(FS)" "$(MODE)"; rc=$$?; \
 	p=$$(cat $$pf); rm -f $$pf; \
 	if [ -n "$$p" ] && [ "$${V49_KEEP_PROJ:-0}" != 1 ]; then rm -rf $(OUT)/$$p; echo "deleted $(OUT)/$$p"; fi; \
 	exit $$rc
 
 list: check-board
-	@printf "%-38s %-9s %s\n" build kind "status (built / TIMING-FAIL / - not built)"
+	@printf "%-40s %-12s %s\n" build kind "status (built / TIMING-FAIL / - not built)"
 	@grep -v '^#' boards/$(BOARD)/builds.txt | while read -r n f fs kind s; do \
 	    [ -n "$$n" ] || continue; \
-	    name=$(BOARD)_v49_$${n}ch_qsfp_f$${f}_fs$$(echo $$fs | tr . p); \
+	    case $$kind in iq-*) m=iq;; *) m=;; esac; \
+	    name=$(BOARD)_v49$${m}_$${n}ch_qsfp_f$${f}_fs$$(echo $$fs | tr . p); \
 	    if [ -f $(OUT)/bitstreams/$$name.bit ]; then st=built; \
 	    elif [ -f $(OUT)/bitstreams_timing_fail/$$name.bit ]; then st=TIMING-FAIL; else st=-; fi; \
-	    printf "%-38s %-9s %s\n" $$name $$kind $$st; done
+	    printf "%-40s %-12s %s\n" $$name $$kind $$st; done
 
 clean: check-board
 	rm -rf $(OUT)

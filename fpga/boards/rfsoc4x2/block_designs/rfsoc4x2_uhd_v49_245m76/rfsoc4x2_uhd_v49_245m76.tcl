@@ -34,8 +34,23 @@
 #   V49_FACTOR       RFDC converter factor F, a v49_geometry row of N
 #                    (default: N's first row)
 #   V49_FS           converter sample rate fs, MS/s (default 4915.2)
+#   V49_MODE         converter mode (Protocol §12): real (default) or iq
 #   V49_DEFINE_ONLY  1: define the v49_* procs and return without building
-# The block design is named rfsoc4x2_v49_<N>ch_qsfp.
+# The block design is named rfsoc4x2_v49_<N>ch_qsfp (real) or
+# rfsoc4x2_v49iq_<N>ch_qsfp (iq): v49_design_name.
+#
+# Converter mode (v49_mode). real: every ADC Real->I/Q, every DAC
+# I/Q->Real, one converter per channel. iq: the RX side I/Q->I/Q (PG269
+# "Dual RF-ADC I/Q Input to I/Q Output", for an external analog I/Q front
+# end): the two converters of dual RF-ADC tiles 0 and 2 pair up, I = vin<t>_01,
+# Q = vin<t>_23, and leave as I on m<t>0 and Q on m<t>1 -- the same two
+# streams a real-mode converter 0 gives, so the joiners take them unchanged
+# (v49_channel_slices: channel 1 moves from m02/m03 to m00/m01). The TX side
+# stays I/Q->Real: on this part a DAC I/Q output pairs block 0 with block 2
+# of a tile, and the board brings only vout00 and vout20 (block 0 of two
+# tiles) out to SMAs, so no DAC I/Q pair is reachable. All four ADC SMAs are
+# used: channel 0 = tile 2 (ADC_B I, ADC_A Q), channel 1 = tile 0 (ADC_D I,
+# ADC_C Q), as the Real Digital reference manual names them (v49_rfdc_iq).
 #
 # The RFSoC 4x2's RF-ADC tiles are DUAL: in I/Q mode each converter delivers I
 # and Q on two AXIS streams (m<t><2k> = I, m<t><2k+1> = Q, Data_Width samples
@@ -312,6 +327,21 @@ proc v49_fs {} {
   expr {[info exists ::V49_FS] ? double($::V49_FS) : 4915.2}
 }
 
+# The converter mode (V49_MODE, set by fpga/flow/build.tcl; Protocol §12):
+# real (default) or iq (RX I/Q->I/Q, TX I/Q->Real). The header has what iq
+# changes.
+proc v49_mode {} {
+  set m [expr {[info exists ::V49_MODE] && $::V49_MODE ne "" ? $::V49_MODE : "real"}]
+  if {$m ni {real iq}} { error "v49: V49_MODE '$m': expected real or iq" }
+  return $m
+}
+
+# The block design's name (fpga/flow/build.tcl names the build after it):
+# <board>_v49_<N>ch_qsfp, <board>_v49iq_<N>ch_qsfp in iq mode
+proc v49_design_name {board nch} {
+  return ${board}_v49[expr {[v49_mode] eq "iq" ? "iq" : ""}]_${nch}ch_qsfp
+}
+
 proc v49_geometry {nch {F ""}} {
   # N -> list of {F S}, the default (first) row is the max-rate build
   set rows [dict create \
@@ -457,9 +487,38 @@ proc v49_converter_streams {nch S beat_w} {
 }
 
 # The converter slices each channel streams (the converter cabling):
-#   channel 0: DAC 20, ADC 20 (I) + 21 (Q);  channel 1: DAC 00, ADC 02 (I) + 03 (Q)
+#   real  channel 0: DAC 20, ADC 20 (I) + 21 (Q) of converter vin2_01;
+#         channel 1: DAC 00, ADC 02 (I) + 03 (Q) of converter vin0_23
+#   iq    channel 0: DAC 20, ADC 20 (I = vin2_01) + 21 (Q = vin2_23);
+#         channel 1: DAC 00, ADC 00 (I = vin0_01) + 01 (Q = vin0_23)
 proc v49_channel_slices {} {
+  if {[v49_mode] eq "iq"} {
+    return [dict create 0 {dac 20 adc_i 20 adc_q 21} 1 {dac 00 adc_i 00 adc_q 01}]
+  }
   return [dict create 0 {dac 20 adc_i 20 adc_q 21} 1 {dac 00 adc_i 02 adc_q 03}]
+}
+
+# iq mode: RX I/Q->I/Q on dual RF-ADC tiles 0 and 2 (the IP's rules,
+# measured on this design in Vivado 2021.1): ADC_Mixer_Mode 1 on slice 0
+# puts slices 0 and 1 (I and Q of the pair, fine mixer) and slices 2 and 3
+# (mixer Off, m<t>2 / m<t>3 gone) into I/Q->I/Q. Tiles 1 and 3 (one
+# converter each on this board, unused) and every DAC stay as they are.
+# Writing a converter mode drops Multi_Tile_Sync, so the dict re-asserts it.
+proc v49_rfdc_iq {rfdc} {
+  set cfg [list CONFIG.ADC_Mixer_Mode00 1 CONFIG.ADC_Mixer_Mode20 1]
+  foreach p [v49_rfdc_props $rfdc {(ADC|DAC)[0-3]_Multi_Tile_Sync}] { lappend cfg $p true }
+  set_property -dict $cfg $rfdc
+  puts "V49_MODE iq: ADC tiles 0 and 2 I/Q->I/Q, DACs I/Q->Real"
+}
+
+# The mixer every enabled slice must have ({Mixer_Mode Mixer_Type}): real =
+# Real->I/Q / I/Q->Real, fine, everywhere; iq = ADC tiles 0, 2 I/Q->I/Q
+# (slices 0, 1 fine, 2, 3 Off, without AXIS ports), the rest as real
+proc v49_slice_mixer {k t b} {
+  if {[v49_mode] eq "iq" && $k eq "ADC" && $t in {0 2}} {
+    return [list 1 [expr {$b < 2 ? 2 : 3}]]
+  }
+  return {0 2}
 }
 
 # Errors on any mismatch between the compiled block design and v49_geometry:
@@ -484,6 +543,13 @@ proc verify_rate_variant {F {nch 1}} {
         if {$v ne $F} { error "v49: ${k}_${mode}_Mode${t}${b} is '$v', expected $F on every tile and slice" }
         set v [get_property CONFIG.${k}_Data_Width${t}${b} $rfdc]
         if {$v ne $dw} { error "v49: ${k}_Data_Width${t}${b} is '$v', expected $dw on every slice" }
+        set mm [get_property CONFIG.${k}_Mixer_Mode${t}${b} $rfdc]
+        set mt [get_property CONFIG.${k}_Mixer_Type${t}${b} $rfdc]
+        lassign [v49_slice_mixer $k $t $b] want_mm want_mt
+        if {$mm != $want_mm || $mt != $want_mt} { error "v49: ${k} tile $t slice $b: Mixer_Mode $mm Mixer_Type $mt, expected $want_mm $want_mt ([v49_mode] mode)" }
+        set port [expr {$k eq "ADC" ? "m" : "s"}]${t}${b}_axis
+        set has [expr {[get_bd_intf_pins -quiet $rfdc/$port] ne ""}]
+        if {$has != ($want_mt != 3)} { error "v49: $rfdc/$port [expr {$has ? "exists" : "is missing"}] ([v49_mode] mode)" }
       }
     }
     foreach k {ADC DAC} {
@@ -527,13 +593,14 @@ proc verify_rate_variant {F {nch 1}} {
   lassign [v49_stream_cells $nch] j b
   if {[get_property CONFIG.C_S_AXIS_TDATA_WIDTH $j] != 16 * $S} { error "v49: $j C_S_AXIS_TDATA_WIDTH is [get_property CONFIG.C_S_AXIS_TDATA_WIDTH $j], expected [expr {16 * $S}]" }
   set conv rfdc/usp_rf_data_converter
+  set cs [v49_channel_slices]
   if {$nch == 1} {
-    set ins [list $j/s_i_axis $conv/m20_axis $j/s_q_axis $conv/m21_axis \
-                  rfdc/axis_register_slice_1/M_AXIS $conv/s20_axis]
+    set ins [list $j/s_i_axis $conv/m[dict get $cs 0 adc_i]_axis $j/s_q_axis $conv/m[dict get $cs 0 adc_q]_axis \
+                  rfdc/axis_register_slice_1/M_AXIS $conv/s[dict get $cs 0 dac]_axis]
   } else {
-    set ins [list $j/s_ch0_i_axis $conv/m20_axis $j/s_ch0_q_axis $conv/m21_axis \
-                  $j/s_ch1_i_axis $conv/m02_axis $j/s_ch1_q_axis $conv/m03_axis \
-                  $b/M00_AXIS $conv/s20_axis $b/M01_AXIS $conv/s00_axis]
+    set ins [list $j/s_ch0_i_axis $conv/m[dict get $cs 0 adc_i]_axis $j/s_ch0_q_axis $conv/m[dict get $cs 0 adc_q]_axis \
+                  $j/s_ch1_i_axis $conv/m[dict get $cs 1 adc_i]_axis $j/s_ch1_q_axis $conv/m[dict get $cs 1 adc_q]_axis \
+                  $b/M00_AXIS $conv/s[dict get $cs 0 dac]_axis $b/M01_AXIS $conv/s[dict get $cs 1 dac]_axis]
     set cw [expr {$beat_w / 2}]
     foreach {k v} [list M00_TDATA_REMAP "tdata\[[expr {$cw - 1}]:0\]" M01_TDATA_REMAP "tdata\[[expr {2 * $cw - 1}]:$cw\]"] {
       if {[get_property CONFIG.$k $b] ne $v} { error "v49: $b $k is '[get_property CONFIG.$k $b]', expected $v" }
@@ -598,7 +665,12 @@ proc verify_rate_variant {F {nch 1}} {
   foreach slave [dict keys $amap] {
     if {$slave ni $seen} { error "v49: $slave is not mapped in the PS address space" }
   }
-  puts "V49_RATE verified (RFSoC4x2): N=$nch, factor $F on all $nslice enabled slices (ADC Data_Width $adc_dw,\
+  # SYSREF (MTS) into both converter directions: the IP regenerates its
+  # pins when a mode changes, which must not drop these nets
+  foreach p {user_sysref_adc user_sysref_dac} {
+    if {[get_bd_nets -quiet -of_objects [get_bd_pins $rfdc/$p]] eq ""} { error "v49: $rfdc/$p is not connected" }
+  }
+  puts "V49_RATE verified (RFSoC4x2): [v49_mode] mode, N=$nch, factor $F on all $nslice enabled slices (ADC Data_Width $adc_dw,\
         DAC $dac_dw), fabric $fabric MHz on every tile, clk_wiz $clk MHz, beat $beat_w b, TICK_STEP $tick_step,\
         TX buffer [dict get $tbuf TX_BUF_WORDS] words,\
         [expr {$nch > 1 ? "beamformers N_CH $nch PIPE $bf_pipe" : "no beamformers"}], PS address map as on ZCU216"
@@ -642,7 +714,7 @@ if { [get_property PART [current_project]] ne "xczu48dr-ffvg1517-2-e" } {
 }
 
 variable design_name
-set design_name rfsoc4x2_v49_${v49_nch}ch_qsfp
+set design_name [v49_design_name rfsoc4x2 $v49_nch]
 if { [get_files -quiet ${design_name}.bd] ne "" } {
    error "Design <$design_name> already exists in the project"
 }
@@ -1107,6 +1179,9 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
    CONFIG.DAC_Slice30_Enable {true} \
  ] $usp_rf_data_converter
 
+  # iq: pair the ADC converters before anything is wired to their streams
+  if {[v49_mode] eq "iq"} { v49_rfdc_iq $usp_rf_data_converter }
+
   # Create interface connections
   connect_bd_intf_net -intf_net Conn5 [get_bd_intf_pins adc2_clk] [get_bd_intf_pins usp_rf_data_converter/adc2_clk]
   connect_bd_intf_net -intf_net Conn6 [get_bd_intf_pins dac2_clk] [get_bd_intf_pins usp_rf_data_converter/dac2_clk]
@@ -1119,6 +1194,7 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
   connect_bd_intf_net -intf_net axis_register_slice_0_M_AXIS [get_bd_intf_pins M_ADC_AXIS] [get_bd_intf_pins axis_register_slice_0/M_AXIS]
   connect_bd_intf_net -intf_net ${jn}_m_axis [get_bd_intf_pins $jn/m_axis] [get_bd_intf_pins axis_register_slice_0/S_AXIS]
   # converter streams (v49_channel_slices)
+  set cs [v49_channel_slices]
   if {$nch == 1} {
     connect_bd_intf_net -intf_net axis_register_slice_1_M_AXIS [get_bd_intf_pins axis_register_slice_1/M_AXIS] [get_bd_intf_pins usp_rf_data_converter/s20_axis]
     connect_bd_intf_net -intf_net usp_rf_data_converter_m20_axis [get_bd_intf_pins $jn/s_i_axis] [get_bd_intf_pins usp_rf_data_converter/m20_axis]
@@ -1129,8 +1205,8 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
     connect_bd_intf_net -intf_net axis_broadcaster_0_M01_AXIS [get_bd_intf_pins axis_broadcaster_0/M01_AXIS] [get_bd_intf_pins usp_rf_data_converter/s00_axis]
     connect_bd_intf_net -intf_net adc_pair0_i_axis [get_bd_intf_pins $jn/s_ch0_i_axis] [get_bd_intf_pins usp_rf_data_converter/m20_axis]
     connect_bd_intf_net -intf_net adc_pair0_q_axis [get_bd_intf_pins $jn/s_ch0_q_axis] [get_bd_intf_pins usp_rf_data_converter/m21_axis]
-    connect_bd_intf_net -intf_net adc_pair1_i_axis [get_bd_intf_pins $jn/s_ch1_i_axis] [get_bd_intf_pins usp_rf_data_converter/m02_axis]
-    connect_bd_intf_net -intf_net adc_pair1_q_axis [get_bd_intf_pins $jn/s_ch1_q_axis] [get_bd_intf_pins usp_rf_data_converter/m03_axis]
+    connect_bd_intf_net -intf_net adc_pair1_i_axis [get_bd_intf_pins $jn/s_ch1_i_axis] [get_bd_intf_pins usp_rf_data_converter/m[dict get $cs 1 adc_i]_axis]
+    connect_bd_intf_net -intf_net adc_pair1_q_axis [get_bd_intf_pins $jn/s_ch1_q_axis] [get_bd_intf_pins usp_rf_data_converter/m[dict get $cs 1 adc_q]_axis]
   }
 
   # Create port connections

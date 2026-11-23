@@ -1,9 +1,10 @@
-# build.tcl -- build one bitstream of one board: <board>_v49_<N>ch_qsfp_f<F>_fs<fs>
+# build.tcl -- build one bitstream of one board: <board>_v49<m>_<N>ch_qsfp_f<F>_fs<fs>
 # (the board as a UHD device over 100 GbE). `make -C fpga BOARD=<board> bitstream
-# N=<N> [F=<F>] [FS=<fs>]` (and the templates / ladder targets) call it; directly:
+# N=<N> [F=<F>] [FS=<fs>] [MODE=iq]` (and the templates / iq-templates / ladder
+# targets) call it; directly:
 #
 #   vivado -mode batch -nojournal -nolog -source fpga/flow/build.tcl \
-#          -tclargs <board> <N> [bd|synth|bit|impl] [jobs] [factor] [fs]
+#          -tclargs <board> <N> [bd|synth|bit|impl] [jobs] [factor] [fs] [real|iq]
 #
 #   bd     block design only (validates it and runs every v49 check)
 #   synth  + synthesis
@@ -29,7 +30,10 @@
 #
 # factor = RFDC converter factor, a v49_geometry row of the design (default:
 # that N's first row, the template); fs = converter rate in MS/s (default:
-# board_fs_default).
+# board_fs_default); mode = the converters' mixer mode (Protocol §12): real
+# (default; ADC Real->I/Q, DAC I/Q->Real, one converter per channel, <m>
+# empty) or iq (I/Q->I/Q where the board can: an I/Q pair of converters per
+# channel, <m> = iq). The design takes it as V49_MODE.
 #
 # Vivado release: one that fpga/flow/versions.txt builds a PYNQ version with
 # (the Makefile's PYNQ= picks it and checks it is the one on PATH; it passes
@@ -41,7 +45,7 @@
 set flow        [file dirname [file normalize [info script]]]
 set fpga        [file normalize $flow/..]
 set repo_root   [file normalize $fpga/..]
-if {$argc < 2} { error "usage: build.tcl -tclargs <board> <N> [bd|synth|bit|impl] [jobs] [factor] [fs]" }
+if {$argc < 2} { error "usage: build.tcl -tclargs <board> <N> [bd|synth|bit|impl] [jobs] [factor] [fs] [real|iq]" }
 set board       [lindex $argv 0]
 set board_dir   $fpga/boards/$board
 if {![file exists $board_dir/board.tcl]} { error "v49: no board $board (no $board_dir/board.tcl)" }
@@ -50,6 +54,8 @@ set V49_NCH     [lindex $argv 1]
 set step        [expr {$argc > 2 ? [lindex $argv 2] : "bit"}]
 set jobs        [expr {$argc > 3 ? [lindex $argv 3] : 8}]
 set V49_FS      [expr {$argc > 5 && [lindex $argv 5] ne "" ? double([lindex $argv 5]) : $board_fs_default}]
+set V49_MODE    [expr {$argc > 6 && [lindex $argv 6] ne "" ? [lindex $argv 6] : "real"}]
+if {$V49_MODE ni {real iq}} { error "v49: mode '$V49_MODE': expected real or iq" }
 set outdir      [expr {[info exists ::env(V49_OUT)] && $::env(V49_OUT) ne "" ? [file normalize $::env(V49_OUT)] : "$fpga/build/$board"}]
 # cmac_100g's GT sites (create_cmac_ip.tcl reads it)
 set CMAC_LANES  $board_cmac_lanes
@@ -120,12 +126,13 @@ proc v49_bd_of_fs {fs xrfclk families} {
 set bd          [v49_bd_of_fs $V49_FS $repo_root/rfsoc/rfsoc_lib/xrfclk/$board_xrfclk $board_families]
 set here        $board_dir/block_designs/$bd
 if {![file exists $here]} { error "v49: no design directory $here" }
-puts "V49_BD $bd (board $board, fs $V49_FS MS/s)"
+puts "V49_BD $bd (board $board, fs $V49_FS MS/s, mode $V49_MODE)"
 # the design's procs only (v49_geometry: the factor names the build)
 set V49_DEFINE_ONLY 1
 source $here/$bd.tcl
 unset V49_DEFINE_ONLY
-set design_name ${board}_v49_${V49_NCH}ch_qsfp
+# the design's own name (<board>_v49_<N>ch_qsfp, <board>_v49iq_<N>ch_qsfp)
+set design_name [v49_design_name $board $V49_NCH]
 set V49_FACTOR  [dict get [v49_geometry $V49_NCH [expr {$argc > 4 ? [lindex $argv 4] : ""}]] F]
 set variant     "_f${V49_FACTOR}_fs[string map {. p} [format %g $V49_FS]]"
 set proj_name   ${design_name}${variant}_proj

@@ -71,3 +71,18 @@
 16 20 2500   ladder
 16 24 2500   ladder
 16 40 2500   ladder
+# iq-template: the same templates in I/Q->I/Q mode (Protocol §12; build.tcl
+# mode iq, named zcu216_v49iq_...): one channel = one I/Q converter pair, so
+# 1, 2, 4 or 8 channels; a channel's stream and the rows are the real ones'.
+1  2  2500   iq-template
+2  2  2500   iq-template
+4  2  2500   iq-template Performance_ExtraTimingOpt
+8  4  2500   iq-template Performance_ExtraTimingOpt
+1  2  2457.6 iq-template
+2  2  2457.6 iq-template
+4  2  2457.6 iq-template Performance_ExtraTimingOpt
+8  4  2457.6 iq-template Performance_ExtraTimingOpt
+1  2  2400   iq-template
+2  2  2400   iq-template
+4  2  2400   iq-template Performance_ExtraTimingOpt
+8  4  2400   iq-template Performance_ExtraTimingOpt

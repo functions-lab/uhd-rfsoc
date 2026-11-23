@@ -12,7 +12,7 @@ Rules and map of the FPGA side. `README.md` has the commands; each board's
 | `flow/build.tcl` | one build of one board: project, CMAC IP, block design, generated RTL top (`v49_gen_top`), bitstream, outputs |
 | `flow/ladder.sh` | the builds of `builds.txt` (filtered by kind / fs / name), in parallel, with a summary |
 | `boards/<b>/board.tcl` | the board's facts for the flow: part, board part, board files, xrfclk dir, clock families, CMAC lanes, top tie-offs, XDC net checks |
-| `boards/<b>/builds.txt` | `N F fs kind [strategy]`: the templates and fixed-factor builds, each with its implementation strategy |
+| `boards/<b>/builds.txt` | `N F fs kind [strategy]`: the templates, the I/Q->I/Q templates (kind `iq-template`) and fixed-factor builds, each with its implementation strategy |
 | `boards/<b>/block_designs/<b>_uhd_v49[_245m76]/` | the design of a clock family (`.tcl` + `.xdc`), every N |
 | `boards/rfsoc4x2/board_files/` | Real Digital's Vivado board files (vendored, Apache-2.0): do not edit |
 | `ip/src/uhd_ip/`, `ip/repo/uhd_ip/` | the data-plane cores: sources + sims, and packaged (`make package`) |
@@ -24,8 +24,19 @@ Rules and map of the FPGA side. `README.md` has the commands; each board's
 - `flow/` names no board: everything board-specific is in `boards/<b>/`
   (`board.tcl` variables are all `board_*`). A new board is a new directory
   plus its xrfclk register files (`README.md`, "Add a board").
+- Converter mode (Protocol §12): every design builds both, `V49_MODE`
+  `real` (default) or `iq` (`build.tcl` mode argument, `MODE=` / kind
+  `iq-*` in `builds.txt`). iq pairs the converters in the RFDC IP itself
+  (each design's `v49_rfdc_iq`, before anything is wired to the converter
+  streams: the Q blocks' AXIS ports disappear), maps channel c to the pair's
+  I block (`v49_channel_blocks` / `v49_channel_slices`) and names the
+  design `<b>_v49iq_<N>ch_qsfp` (`v49_design_name`, which `build.tcl`
+  calls). Everything behind the RFDC is the real design's.
+  `verify_rate_variant` checks the mixer mode of every slice and which
+  AXIS ports exist, so a release whose RFDC pairs differently fails there.
 - A block design is ONE self-contained `.tcl` + `.xdc` per board and clock
-  family, parameterised by `V49_NCH` / `V49_FACTOR` / `V49_FS`; never derive
+  family, parameterised by `V49_NCH` / `V49_FACTOR` / `V49_FS` /
+  `V49_MODE`; never derive
   one from another (no sourcing between them). The two families differ only
   in the clock tree (MTS_clk_wiz input 300 / 122.88 MHz, PL_CLK / PL_SYSREF,
   the XDC PL_CLK period, the geometry rows, the default fs): a data-path
@@ -39,9 +50,9 @@ Rules and map of the FPGA side. `README.md` has the commands; each board's
 - The converter factor and Data_Width are block-design parameters on EVERY
   tile and slice (`v49_geometry` is the single table); the daemon's template
   retune is the only run-time factor change (Protocol §8).
-- Names are a contract with the daemon (Protocol §8): design
-  `<b>_v49_<N>ch_qsfp`, bitstream `<b>_v49_<N>ch_qsfp_f<F>_fs<fs>`, `<b>` the
-  board directory's name.
+- Names are a contract with the daemon (Protocol §8, §12): design
+  `<b>_v49_<N>ch_qsfp` (`<b>_v49iq_<N>ch_qsfp` in iq mode), bitstream
+  `<design>_f<F>_fs<fs>`, `<b>` the board directory's name.
 - The PS address map is fixed (daemon and `rfsoc_lib` depend on it):
   MTS_clk_wiz 0x8020_0000, axi_gpio_led 0x8023_0000, axi_intc 0x8024_0000,
   RFDC 0x8028_0000, eth100g 0x8002_0000 .. 0x8007_0000 (Protocol §11,

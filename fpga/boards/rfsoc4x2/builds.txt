@@ -36,3 +36,13 @@
 2  20 5000   ladder
 2  24 5000   ladder
 2  40 5000   ladder
+# iq-template: the templates with the RX side in I/Q->I/Q mode (Protocol
+# §12; build.tcl mode iq, named rfsoc4x2_v49iq_...): channel c's I and Q are
+# the two converters of one dual RF-ADC tile; TX stays I/Q->Real (no DAC I/Q
+# pair reaches an SMA). Strategies as the real templates'.
+1  2  5000   iq-template Performance_ExtraTimingOpt
+2  4  5000   iq-template
+1  2  4915.2 iq-template Performance_ExtraTimingOpt
+2  2  4915.2 iq-template Performance_ExtraTimingOpt
+1  2  4800   iq-template Performance_ExtraTimingOpt
+2  2  4800   iq-template Performance_ExtraTimingOpt

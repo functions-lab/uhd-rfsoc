@@ -38,3 +38,11 @@ Design rules and board facts of the ZCU216 builds; the flow rules are in
   not good is refused unless `--allow-unlocked`.
 - Implementation strategy per build: `builds.txt` (the 512-bit-beat
   templates need Performance_ExtraTimingOpt for the 322 MHz CMAC-side paths).
+- I/Q->I/Q (`V49_MODE iq`, Protocol §12): all eight converter pairs of
+  both directions, I = block 0 / 2, Q = block 1 / 3 of each tile; channel
+  c = tile c/2, block 2*(c%2), N = 1, 2, 4, 8 with the rows of the real
+  design (a pair's stream has the real channel's width). Measured on the
+  RFDC IP (2021.1, 2.5): `ADC_Mixer_Mode 1` on the I block pairs the ADCs;
+  the DACs refuse `DAC_Mixer_Mode 1` until `DAC_Data_Type 1` (I/Q output)
+  is set on the I block, which pairs them. The Q block's mixer goes Off,
+  its `m/s<t><b>_axis` disappears, and it must stay enabled.

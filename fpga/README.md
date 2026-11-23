@@ -14,7 +14,10 @@ alone cover every rate.
 
 A bitstream is named `<board>_v49_<N>ch_qsfp_f<F>_fs<fs>.bit`, with a `.hwh`
 next to it: N channels, RFDC factor F, converter rate fs in MS/s (decimal
-point written `p`, e.g. `fs2457p6`).
+point written `p`, e.g. `fs2457p6`). The I/Q-to-I/Q builds (Protocol §12:
+one channel per I/Q converter pair, for an external analog I/Q front end)
+are `<board>_v49iq_<N>ch_qsfp_f<F>_fs<fs>.bit`, built from the same designs
+with `MODE=iq`.
 
 ## Prerequisites
 
@@ -57,6 +60,7 @@ From this directory:
 make BOARD=zcu216 templates             # the ZCU216's 15 templates (PYNQ 2.7)
 make BOARD=rfsoc4x2 templates           # the RFSoC 4x2's 6 templates
 make BOARD=zcu216 PYNQ=3.0 templates    # for PYNQ 3.0 (Vivado 2022.1 on PATH)
+make BOARD=zcu216 iq-templates          # the ZCU216's 12 I/Q-to-I/Q templates (4x2: 6)
 make BOARD=zcu216 list                  # every build: built, TIMING-FAIL or - (not built)
 ```
 
@@ -66,7 +70,8 @@ builds run at once (`MAXPAR=2`) with 6 threads each (`JOBS=6`).
 | target or option | what it does |
 |---|---|
 | `make BOARD=<b> templates [FS=<fs>]` | the templates (only those of one fs with `FS=`) |
-| `make BOARD=<b> bitstream N=<n> [F=<f>] [FS=<fs>]` | one build; F defaults to the template's, fs to the board's first |
+| `make BOARD=<b> iq-templates [FS=<fs>]` | the I/Q-to-I/Q templates (`builds.txt` kind `iq-template`) |
+| `make BOARD=<b> bitstream N=<n> [F=<f>] [FS=<fs>] [MODE=iq]` | one build; F defaults to the template's, fs to the board's first, MODE to `real` |
 | `make BOARD=<b> ladder` | every build in `boards/<b>/builds.txt`, fixed-factor ones too (days) |
 | `make BOARD=<b> list` | the state of every build |
 | `make BOARD=<b> clean` | delete the build directory |
