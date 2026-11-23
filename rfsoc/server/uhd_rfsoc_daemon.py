@@ -4,8 +4,9 @@
 Contract: Protocol (../../AGENTS.md) -- UDP discovery (49700), line-based TCP control
 (49710), VRT-style UDP samples over the 100GbE CMAC link.
 
-    # real hardware (root, PYNQ venv); every zcu216_v49_<N>ch_qsfp*.bit with a
-    # .hwh in --bitstream-dir is a selectable build (N channels, one factor):
+    # real hardware (root, PYNQ venv); every zcu216_v49_<N>ch_qsfp*.bit (and
+    # zcu216_v49iq_<N>ch_qsfp*.bit, I/Q->I/Q, Protocol §12) with a .hwh in
+    # --bitstream-dir is a selectable build (N channels, one factor):
     sudo -E python3 uhd_rfsoc_daemon.py [--bitstream-dir DIR] [--bitstream X.bit]
 
 The same daemon serves an RFSoC 4x2 (rfsoc4x2_v49_<N>ch_qsfp*.bit, N = 1, 2):
@@ -240,11 +241,12 @@ def build_argparser() -> argparse.ArgumentParser:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--bitstream-dir", default=HERE,
                    help="directory scanned for the builds <board>_v49_<N>ch_qsfp*.bit "
-                        "(+ .hwh): N channels, one rate each [%(default)s]")
+                        "and <board>_v49iq_<N>ch_qsfp*.bit (I/Q->I/Q) (+ .hwh): N "
+                        "channels, one rate each [%(default)s]")
     p.add_argument("--bitstream", default=None,
                    help="bitstream loaded at start (.hwh next to it) [<dir>/"
                         f"the board's default (ZCU216: zcu216_v49_1ch_qsfp_f2_fs2500.bit), "
-                        f"else the highest-rate variant]")
+                        f"else the highest-rate real variant]")
     from boards import BOARDS
     p.add_argument("--board", default=None, type=str.upper, choices=tuple(BOARDS),
                    help="board [$UHD_BOARD, else the board of --bitstream, else the "
@@ -311,6 +313,9 @@ def resolve_bitstreams(bitstream_dir: str, bitstream, board=None):
     default = os.path.abspath(os.path.join(bitstream_dir, board.default_bitstream))
     if any(v.bitstream == default for v in variants) or not variants:
         return default, variants
+    # scan_bitstreams lists the real builds first (an I/Q->I/Q build only
+    # when nothing else is installed): a client that names no mode= gets
+    # a real build without a reload
     return variants[0].bitstream, variants
 
 

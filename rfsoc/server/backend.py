@@ -283,6 +283,24 @@ class Backend(ABC):
     rx_decim: int = 2
     tx_interp: int = 2
     data_width: int = 8           # RFDC Data_Width (HwBackend: the build's)
+    # §12: the loaded build's ADC / DAC side is I/Q->I/Q (a channel = an I/Q
+    # pair of converters, tuning = the NCO offset in -fs/2 .. fs/2)
+    rx_iq: bool = False
+    tx_iq: bool = False
+
+    @property
+    def mode(self) -> str:
+        """The loaded build's converter mode (§12): "iq" when either side is
+        I/Q->I/Q, else "real"."""
+        return "iq" if self.rx_iq or self.tx_iq else "real"
+
+    def _iq(self, kind: str) -> bool:
+        return bool(self.rx_iq if kind == "rx" else self.tx_iq)
+
+    def modes(self) -> Dict[str, List[int]]:
+        """Every converter mode some installed build has, with its channel
+        counts (§12)."""
+        return {self.mode: self.channel_counts()}
 
     @property
     def num_rx(self) -> int:
@@ -309,23 +327,29 @@ class Backend(ABC):
         return self.num_channels * self.samp_rate * self.tick_step
 
     # -- channels (§9) ------------------------------------------------------
-    def channel_counts(self) -> List[int]:
-        """Every channel count some installed build offers, ascending."""
-        return [self.num_channels]
+    def channel_counts(self, mode: Optional[str] = None) -> List[int]:
+        """Every channel count some installed build of `mode` (default: the
+        loaded one) offers, ascending."""
+        return [self.num_channels] if (mode or self.mode) == self.mode else []
 
-    def set_channels(self, n: int) -> Tuple[int, float]:
-        """Switch to the build with n channels (reloads the FPGA if n differs
-        from the loaded one). -> (n, tick_rate now in effect)."""
+    def set_channels(self, n: int, mode: str = "real") -> Tuple[int, float]:
+        """Switch to the build with n channels in converter mode `mode`
+        (§12; reloads the FPGA if n or the mode differs from the loaded
+        one). -> (n, tick_rate now in effect)."""
         n = int(n)
-        counts = self.channel_counts()
+        have = self.modes()
+        if mode not in have:
+            raise BackendError(f"no {mode} build installed (modes: "
+                               f"{','.join(sorted(have)) or 'none'})")
+        counts = self.channel_counts(mode)
         if n not in counts:
-            raise BackendError(f"no {n}-channel build installed (have "
+            raise BackendError(f"no {n}-channel {mode} build installed (have "
                                f"{','.join(str(c) for c in counts)})")
-        if n != self.num_channels:
-            self._switch_channels(n)
+        if n != self.num_channels or mode != self.mode:
+            self._switch_channels(n, mode)
         return self.num_channels, self.tick_rate
 
-    def _switch_channels(self, n: int) -> None:
+    def _switch_channels(self, n: int, mode: Optional[str] = None) -> None:
         raise BackendError(f"this device has one channel count ({self.num_channels})")
 
     @property
@@ -432,10 +456,16 @@ class Backend(ABC):
     # (nyquist_plan): under-sampling on RX, an image of the DAC on TX. Both
     # need a bandpass filter for the zone on the RF port, which the daemon and
     # the host say when a channel is tuned there (zone_warning).
+    # An I/Q->I/Q side (§12) tunes the NCO offset of the complex baseband
+    # itself: -fs/2 .. fs/2 (the carrier is the external front end's LO).
     def rx_freq_range(self, ch: int) -> Tuple[float, float]:
+        if self.rx_iq:
+            return (-self.adc_rate / 2.0, self.adc_rate / 2.0)
         return (0.0, self.rf_max_hz)
 
     def tx_freq_range(self, ch: int) -> Tuple[float, float]:
+        if self.tx_iq:
+            return (-self.dac_rate / 2.0, self.dac_rate / 2.0)
         return (0.0, self.rf_max_hz)
 
     def rx_gain_range(self, ch: int) -> Tuple[float, float, float]:
@@ -472,10 +502,12 @@ class Backend(ABC):
     # rf -/+ dsp equal the centre actually programmed. get_*_freq returns rf,
     # get_*_dsp_freq the offset; with no offset rf IS the NCO frequency.
     def _dsp_mem(self, kind: str) -> Dict[int, float]:
+        """The DSP parts per channel, of a direction in its converter mode
+        (an offset kept under a real carrier is none of an I/Q baseband's)."""
         m = getattr(self, "_dsp_offsets", None)
         if m is None:
-            m = self._dsp_offsets = {"rx": {}, "tx": {}}
-        return m[kind]
+            m = self._dsp_offsets = {}
+        return m.setdefault((kind, self._iq(kind)), {})
 
     def get_dsp_freq(self, kind: str, ch: int) -> float:
         return self._dsp_mem(kind).get(int(ch), 0.0)

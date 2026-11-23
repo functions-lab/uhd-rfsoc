@@ -80,6 +80,31 @@ A carrier above the first Nyquist zone (half the converter rate) is tuned
 like any other, and UHD logs a warning: the converter cannot tell the zones
 apart, so put a bandpass filter for the carrier's zone on the RF port.
 
+### I/Q-to-I/Q mode (external analog I/Q front end)
+
+Besides the usual builds, where each converter takes a real RF signal, every
+board has **I/Q-to-I/Q** builds for an external analog I/Q mixer or
+modulator: a channel is then a *pair* of converters, I and Q, and the
+frequency you tune is the digital offset of the complex baseband
+(-fs/2 .. fs/2); the RF carrier is your front end's LO. Both kinds install
+side by side; the device argument `mode=iq` picks one (Protocol §12 in
+[AGENTS.md](AGENTS.md)).
+
+| Board | `mode=iq` channels | I / Q ports |
+|---|---|---|
+| ZCU216 | 1, 2, 4, 8, RX and TX | channel c: tile c/2, I = converter 2k, Q = 2k+1 (k = c%2), ADCs and DACs alike |
+| RFSoC 4x2 | 1, 2, RX only (TX stays real: only two DAC SMAs, on different tiles) | ch0: I = ADC_B, Q = ADC_A; ch1: I = ADC_D, Q = ADC_C |
+
+```sh
+# 2 I/Q channels on a ZCU216, 10 MHz below the front end's LO
+uhd-rfsoc rx_samples_to_file --args type=rfsoc,channels=2,mode=iq --channels 0,1 \
+    --rate 625e6 --freq=-10e6 --nsamps 1000000 --file iq.dat
+```
+
+The board's RF ports are balun- or AC-coupled on most channels, so check
+yours before relying on signals near DC (zero-IF). Not yet verified on
+hardware.
+
 ## Quick start
 
 ### Before you run
@@ -131,6 +156,7 @@ uhd-rfsoc tx_waveforms --args type=rfsoc,channels=2 --rate 625e6 --freq 950e6 \
 | `addr=<board-ip>` | which board; without it, the one discovery finds |
 | `channels=N` | the channel count (default 1); a new N reloads the bitstream (~16 s) |
 | `otw=sc8` / `otw=sc12` | a narrower wire format, for the orange and red rates of the [rate table](#sampling-rate-options) |
+| `mode=iq` | an [I/Q-to-I/Q build](#iq-to-iq-mode-external-analog-iq-front-end): one channel per I/Q converter pair, tuned as a baseband offset (default `mode=real`) |
 
 ## Sampling rate options
 

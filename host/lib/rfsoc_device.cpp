@@ -408,6 +408,7 @@ private:
     //! stream args channels (multi_usrp channels) -> converter channels
     stream_args_t _map_args(bool rx, const stream_args_t& in);
     double _sc_tick_rate = 0.0; // tick rate from the set_channels reply
+    std::string _mode = "real"; // §12: device arg mode= (real / iq)
     //! set_command_time(): tune and gain requests carry " at=<ticks>" (§3c)
     std::mutex _cmd_mutex;
     time_spec_t _cmd_time{0.0};
@@ -451,9 +452,20 @@ rfsoc_device::rfsoc_device(const device_addr_t& args)
                                      "the board's uhd_rfsoc.conf or start the daemon with "
                                      "--data-ip), and no data_ip= device arg was given");
         _st->data_mac  = info.get("data_mac", "");
-        _st->apply_info(info); // tick rate, beat, spp, mtu, §10 formats, §11 bf/rbf
+        _st->apply_info(info); // tick rate, beat, spp, mtu, §10 formats, §11 bf/rbf, §12 mode
         if (_st->tick_rate <= 0.0)
             throw uhd::runtime_error("rfsoc: daemon reports no tick_rate");
+        // §12: the build loaded is of the mode asked for
+        if (info.get("mode", "real") != _mode)
+            throw uhd::runtime_error("rfsoc: asked for a mode=" + _mode + " build, the daemon "
+                                     "loaded " + info.get("fpga", "?") + " (mode "
+                                     + info.get("mode", "real") + ")");
+        if (_mode == "iq")
+            ZLOG_INFO("I/Q->I/Q build " << info.get("fpga", "?") << ": RX "
+                                         << (_st->rx_iq ? "I/Q pairs" : "real") << ", TX "
+                                         << (_st->tx_iq ? "I/Q pairs" : "real")
+                                         << "; the frequency of an I/Q side is the NCO offset "
+                                            "of the complex baseband, -fs/2 .. fs/2");
         // §3: the format the client streams in, declared with set_rx_rate
         if (args.has_key("otw"))
             _st->set_cur_otw(otw_lookup(args["otw"]).name);
@@ -525,23 +537,43 @@ void rfsoc_device::_select_channels(const device_addr_t& args)
     if (want != 1 and want != 2 and want != 4 and want != 8 and want != 16)
         throw uhd::value_error("rfsoc: channels=" + std::to_string(want)
                                + " is not a build (1, 2, 4, 8 or 16)");
+    // §12: the converter mode of the build, real (default) or iq
+    // (I/Q->I/Q: a channel is an I/Q converter pair for an external analog
+    // front end). Sent only when iq, so a daemon from before §12 serves the
+    // real builds as always -- and an iq request it does not know is an
+    // error, never a real build in its place.
+    const std::string mode = args.get("mode", "real");
+    if (mode != "real" and mode != "iq")
+        throw uhd::value_error("rfsoc: mode=" + mode + " is not a converter mode (real or iq)");
+    _mode = mode;
     std::vector<std::string> rep;
     // otw=: declare the format with the choice of build (§9), so a loaded
     // build at a rate only that format fits (e.g. sc8) is kept instead of
     // replaced by the sc16 default and loaded again by the next set_*_rate
     const std::string otw = args.has_key("otw") ? otw_lookup(args["otw"]).name : "";
     const std::string cmd = "set_channels " + std::to_string(want);
+    const std::string mode_opt = mode == "iq" ? " mode=iq" : "";
     try {
         // may reload the FPGA (seconds): same budget as a rate change (§8)
         try {
-            rep = _st->ctrl->call_tokens(cmd + (otw.empty() ? "" : " otw=" + otw), _st->rate_timeout);
+            rep = _st->ctrl->call_tokens(cmd + (otw.empty() ? "" : " otw=" + otw) + mode_opt,
+                                         _st->rate_timeout);
         } catch (const uhd::runtime_error& e) {
+            const std::string what = e.what();
+            if (not mode_opt.empty()
+                and (what.find("usage: set_channels") != std::string::npos
+                     or what.find("bad option") != std::string::npos))
+                throw uhd::runtime_error("rfsoc: mode=iq: the daemon on the board has no "
+                                         "I/Q->I/Q support (Protocol §12); update it");
             // a daemon from before set_channels otw=: the plain form
-            if (otw.empty() or std::string(e.what()).find("usage: set_channels") == std::string::npos)
+            if (otw.empty() or what.find("usage: set_channels") == std::string::npos)
                 throw;
             rep = _st->ctrl->call_tokens(cmd, _st->rate_timeout);
         }
     } catch (const uhd::runtime_error& e) {
+        if (not mode_opt.empty())
+            throw uhd::runtime_error(std::string(e.what()) + " -- cannot select the "
+                                     + std::to_string(want) + "-channel I/Q->I/Q build");
         if (std::string(e.what()).find("unknown command") == std::string::npos)
             throw uhd::runtime_error(std::string(e.what()) + " -- cannot select the "
                                      + std::to_string(want) + "-channel build");

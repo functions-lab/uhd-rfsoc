@@ -32,19 +32,26 @@ addr() { ip -4 -br addr show eth0 2>/dev/null | awk '{print $3}' | cut -d/ -f1; 
 check() {
     [ -x "$PY" ] || { echo "no PYNQ Python at $PY: run this on the board (or set UHD_DAEMON_PYTHON)" >&2; exit 1; }
     [ -f "$SRV/uhd_rfsoc.conf" ] || { echo "no $SRV/uhd_rfsoc.conf: run 'sudo rfsoc/setup_board.sh' once (it creates it from uhd_rfsoc.conf.example), then set data_ip in it" >&2; exit 1; }
-    compgen -G "$SRV/*_v49_*ch_qsfp*.bit" > /dev/null || { echo "no bitstreams in $SRV: install them from the PC with rfsoc/get_bitstreams.sh <user>@<board> (prebuilt) or rfsoc/push_bitstreams.sh <bit_dir> <user>@<board> (your builds)" >&2; exit 1; }
+    compgen -G "$SRV/*_v49*_*ch_qsfp*.bit" > /dev/null || { echo "no bitstreams in $SRV: install them from the PC with rfsoc/get_bitstreams.sh <user>@<board> (prebuilt) or rfsoc/push_bitstreams.sh <bit_dir> <user>@<board> (your builds)" >&2; exit 1; }
 }
 
-# the channel counts of the bitstreams here (<board>_v49_<N>ch_qsfp*.bit), e.g. 1/2/4/8/16
+# the channel counts of the bitstreams here (<board>_v49_<N>ch_qsfp*.bit; with
+# iq: those of the I/Q->I/Q builds, <board>_v49iq_<N>ch_qsfp*.bit), e.g. 1/2/4/8/16
 chan_counts() {
-    local f n=(); for f in "$SRV"/*_v49_*ch_qsfp*.bit; do f=${f##*_v49_}; n+=("${f%%ch_*}"); done
-    printf '%s\n' "${n[@]}" | sort -nu | paste -sd/
+    local f n=() pre=_v49_; [ "${1:-}" = iq ] && pre=_v49iq_
+    for f in "$SRV"/*${pre}*ch_qsfp*.bit; do [ -e "$f" ] || continue; f=${f##*$pre}; n+=("${f%%ch_*}"); done
+    [ ${#n[@]} -eq 0 ] || printf '%s\n' "${n[@]}" | sort -nu | paste -sd/
 }
 
 serving_hint() {
-    local c; c=$(chan_counts)
+    local c q; c=$(chan_counts); q=$(chan_counts iq)
     echo "on the PC:  uhd_find_devices --args type=rfsoc"
-    echo "            sudo uhd_usrp_probe --args type=rfsoc,addr=$(addr),channels=${c%%/*}   # channels=$c"
+    if [ -n "$c" ]; then
+        echo "            sudo uhd_usrp_probe --args type=rfsoc,addr=$(addr),channels=${c%%/*}   # channels=$c"
+        [ -z "$q" ] || echo "            I/Q->I/Q builds (Protocol §12): add mode=iq   # channels=$q"
+    elif [ -n "$q" ]; then
+        echo "            sudo uhd_usrp_probe --args type=rfsoc,addr=$(addr),channels=${q%%/*},mode=iq   # I/Q->I/Q, channels=$q"
+    fi
 }
 
 start() {

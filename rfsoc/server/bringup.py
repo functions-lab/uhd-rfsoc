@@ -284,8 +284,8 @@ def main(argv=None) -> int:
     if args.status or args.link_only:
         bit = loaded_bitstream()
         pr(f"loaded bitstream (PYNQ): {bit or '<none>'}")
-        if not re.search(r"_v49_[0-9]+ch_qsfp", bit or "") and not args.force:
-            pr("refusing: no <board>_v49_<N>ch_qsfp build is loaded (--force to override; "
+        if not re.search(r"_v49(iq)?_[0-9]+ch_qsfp", bit or "") and not args.force:
+            pr("refusing: no <board>_v49[iq]_<N>ch_qsfp build is loaded (--force to override; "
                "an unmapped AXI read can hang the board)")
             return 2
         eth = E.Eth100G(None)          # fallback addresses; constructor only reads

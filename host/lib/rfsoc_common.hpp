@@ -172,6 +172,10 @@ struct dev_state
     //! §11: the loaded build has the RX beamformer (info rbf=1; a daemon or
     //! bitstream from before it: no key / rbf=0)
     std::atomic<bool> rbf{false};
+    //! §12: the loaded build's ADC / DAC side is I/Q->I/Q (info rx_iq= /
+    //! tx_iq=; a daemon from before it: no key = real): a channel is an I/Q
+    //! pair of converters, tuning is the NCO offset in -fs/2 .. fs/2
+    std::atomic<bool> rx_iq{false}, tx_iq{false};
     //! the stream format declared with set_rx_rate (§3 otw=): device arg
     //! otw=, then the format of the latest streamer; empty = say nothing
     void set_cur_otw(const std::string& f);
@@ -209,7 +213,8 @@ struct dev_state
     //! rate change can load a build of another fs (§8a): apply_info() takes it.
     std::atomic<double> adc_rate{0.0}, dac_rate{0.0};
     //! Nyquist zone (1..) of carrier `hz` on the RX or TX converters; 1 while
-    //! fs is unknown
+    //! fs is unknown, and always on an I/Q->I/Q side (§12: no zones, the
+    //! frequency is a baseband offset)
     int nyquist_zone(bool rx, double hz) const;
 
     double get_rx_rate(size_t ch) const

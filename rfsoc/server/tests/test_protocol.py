@@ -329,5 +329,65 @@ class TuneAndStream(unittest.TestCase):
         self.assertEqual(c.handle_line(s, "stats"), "OK overflows=0;pkts=0")
 
 
+class ModeBackend(FakeBackend):
+    """Real and I/Q->I/Q builds installed (Protocol §12): 1 and 2 channels
+    in each mode; tuning clamps to the loaded mode's range."""
+
+    def modes(self):
+        return {"iq": [1, 2], "real": [1, 2]}
+
+    def channel_counts(self, mode=None):
+        return self.modes()[mode or self.mode]
+
+    def _switch_channels(self, n, mode=None):
+        self.num_channels = n
+        self.rx_iq = self.tx_iq = (mode or self.mode) == "iq"
+        self.switches = getattr(self, "switches", []) + [(n, self.mode)]
+
+    def set_rx_freq(self, ch, hz):
+        lo, hi = self.rx_freq_range(ch)
+        self._rx[ch] = coerce_nco(min(hi, max(lo, hz)), self.adc_rate, hi)
+        return self._rx[ch]
+
+
+class IqMode(unittest.TestCase):
+    def test_info_and_set_channels_mode(self):
+        be = ModeBackend(1)
+        c = ControlCore(be, serial="FAKE-1", name="zcu216", data_ip="192.0.2.2",
+                        data_mac="02:00:00:00:00:01")
+        s = Session("test:1", "192.0.2.1")
+        d = kv(c.handle_line(s, "info"))
+        self.assertEqual((d["mode"], d["rx_iq"], d["tx_iq"]), ("real", "0", "0"))
+        self.assertEqual(d["modes"], "iq:1+2,real:1+2")
+        self.assertEqual(c.handle_line(s, "claim"), "OK")
+        # the same N in the other mode reloads; absent mode= is real
+        self.assertTrue(c.handle_line(s, "set_channels 1 mode=iq").startswith("OK 1 "))
+        self.assertEqual(be.switches, [(1, "iq")])
+        d = kv(c.handle_line(s, "info"))
+        self.assertEqual((d["mode"], d["rx_iq"], d["tx_iq"]), ("iq", "1", "1"))
+        self.assertTrue(c.handle_line(s, "set_channels 2 otw=sc8 mode=iq").startswith("OK 2 "))
+        self.assertTrue(c.handle_line(s, "set_channels 2").startswith("OK 2 "))
+        self.assertEqual(be.switches[-1], (2, "real"))
+        self.assertTrue(c.handle_line(s, "set_channels 1 mode=foo").startswith("ERR bad option 'mode=foo'"))
+        # a refused request declares nothing: otw= before the bad option stays unset
+        before = c._otw_pref
+        self.assertTrue(c.handle_line(s, "set_channels 2 otw=fc32 mode=bogus").startswith("ERR"))
+        self.assertEqual(c._otw_pref, before)
+        self.assertTrue(c.handle_line(s, "set_channels 4 mode=iq").startswith("ERR"))
+
+    def test_iq_tuning_is_the_nco_offset(self):
+        be = ModeBackend(1)
+        c = ControlCore(be, serial="FAKE-1", name="zcu216", data_ip="192.0.2.2",
+                        data_mac="02:00:00:00:00:01")
+        s = Session("test:1", "192.0.2.1")
+        c.handle_line(s, "claim")
+        self.assertEqual(c.handle_line(s, "get_rx_freq_range 0"), "OK 0 6000000000")
+        c.handle_line(s, "set_channels 1 mode=iq")
+        self.assertEqual(c.handle_line(s, "get_rx_freq_range 0"), "OK -1250000000 1250000000")
+        self.assertEqual(c.handle_line(s, "get_tx_freq_range 0"), "OK -1250000000 1250000000")
+        self.assertAlmostEqual(float(c.handle_line(s, "set_rx_freq 0 -10e6").split()[1]), -10e6, delta=1.0)   # 48-bit NCO grid
+        self.assertEqual(float(c.handle_line(s, "set_rx_freq 0 9e9").split()[1]), 1.25e9)
+
+
 if __name__ == "__main__":
     unittest.main()

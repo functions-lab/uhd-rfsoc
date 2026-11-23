@@ -24,6 +24,20 @@ def nco_on_sysref():
     return src == 'SYSREF'
 
 
+def iq_blocks(kind, q=False):
+    """The (tile, block)s of `kind` ('ADC' / 'DAC') the build compiled
+    I/Q->I/Q (Protocol §12; the daemon puts them in RFDC_CONFIG from the
+    .hwh): the pairs' I converters (C2C mixer), or with q=True their Q
+    converters (block + 1), which have no digital path -- no mixer, factor
+    or NCO -- and take only analog settings."""
+    return {tuple(x) for x in RFDC_CONFIG.get(f'{kind}{"C2CQBlocks" if q else "C2CBlocks"}', ())}
+
+
+# xrfdc constants by value where an older wrapper lacks the name (xrfdc.h)
+MIXER_MODE_C2C = getattr(xrfdc, 'MIXER_MODE_C2C', 1)
+MIXER_SCALE_0P7 = getattr(xrfdc, 'MIXER_SCALE_0P7', 2)
+
+
 class MyRFdcStatus:
     """Status of RF Data Converter"""
 
@@ -358,12 +372,47 @@ class MyRFdc:
     @staticmethod
     def _block_mixer_cfg(base, kind, tile_id, block_id):
         """The mixer dict for one block: its own NCO (per-block key, falling
-        back to the flat one) and the configured event source."""
+        back to the flat one) and the configured event source. The I
+        converter of an I/Q->I/Q pair (iq_blocks) mixes complex to complex
+        (C2C) at scale 0.7, as the driver's AUTO scale does for every mode but
+        R2C: a full-scale I and Q rotated by the NCO reach sqrt(2) of full
+        scale, which 1.0 would clip (3 dB of headroom)."""
         cfg = dict(base)
         cfg['Freq'] = RFDC_CONFIG[f'{kind}NCO{tile_id}{block_id}']
+        if (tile_id, block_id) in iq_blocks(kind):
+            cfg['MixerMode'] = MIXER_MODE_C2C
+            cfg['FineMixerScale'] = MIXER_SCALE_0P7
         if nco_on_sysref():
             cfg['EventSource'] = xrfdc.EVNT_SRC_SYSREF
         return cfg
+
+    @staticmethod
+    def _write_nco(kind, tile, block_id, block, nco_freq_mhz):
+        """The NCO frequency of a block. On the I converter of an I/Q pair
+        the whole C2C mixer goes with it (mode C2C, scale 0.7): the DAC tile
+        reset inside MTS (mts.py) brings back the compiled mixer settings,
+        and this is the write every bring-up, retune and tune ends with."""
+        if (tile.tile_id, block_id) in iq_blocks(kind):
+            cfg = dict(block.MixerSettings)
+            cfg.update({'Freq': nco_freq_mhz, 'MixerMode': MIXER_MODE_C2C,
+                        'FineMixerScale': MIXER_SCALE_0P7})
+            block.MixerSettings = cfg
+        else:
+            block.MixerSettings['Freq'] = nco_freq_mhz
+
+    @staticmethod
+    def _config_q_block(kind, tile, block_id, nyquist_zone):
+        """The Q converter of an I/Q->I/Q pair: analog only (its digital
+        path is the I converter's). The Nyquist zone is the analog side's
+        (calibration); anything the driver refuses there is logged, the
+        pair's stream is the I block's."""
+        try:
+            tile.blocks[block_id].NyquistZone = nyquist_zone
+        except Exception as e:
+            logging.warning(f"{kind} tile {tile.tile_id} block {block_id} (Q of an I/Q "
+                            f"pair): NyquistZone not set ({e})")
+        logging.info(f"{kind} tile {tile.tile_id} {kind} block {block_id} is the Q "
+                     f"converter of an I/Q pair (analog only)")
 
     def config_dac_nco(self, tile, block_id, nco_freq_mhz):
         """Configure the NCO freq of a DAC block (within +-Fs/2; negative
@@ -371,9 +420,11 @@ class MyRFdc:
         self._check_nco("DAC", tile, nco_freq_mhz)
         block_enabled = self.rfdc_status.get_dac_block_enb(
             tile.tile_id, block_id)
+        if (tile.tile_id, block_id) in iq_blocks("DAC", q=True):
+            return      # Q of an I/Q pair: its I converter's NCO mixes both
         if block_enabled:
             block = tile.blocks[block_id]
-            block.MixerSettings['Freq'] = nco_freq_mhz
+            self._write_nco("DAC", tile, block_id, block, nco_freq_mhz)
             self._apply_mixer(block)
             logging.info(
                 f"DAC tile {tile.tile_id} DAC block {block_id} NCO frequency is set to {nco_freq_mhz} MHz!")
@@ -385,7 +436,9 @@ class MyRFdc:
         """Configure a single DAC block within a tile."""
         block_enabled = self.rfdc_status.get_dac_block_enb(
             tile.tile_id, block_id)
-        if block_enabled:
+        if block_enabled and (tile.tile_id, block_id) in iq_blocks("DAC", q=True):
+            self._config_q_block("DAC", tile, block_id, self.rfdc_cfg.dac_block_cfg['NyquistZone'])
+        elif block_enabled:
             block = tile.blocks[block_id]
             block.NyquistZone = self.rfdc_cfg.dac_block_cfg['NyquistZone']
             block.MixerSettings = self._block_mixer_cfg(
@@ -417,9 +470,11 @@ class MyRFdc:
         self._check_nco("ADC", tile, nco_freq_mhz)
         block_enabled = self.rfdc_status.get_adc_block_enb(
             tile.tile_id, block_id)
+        if (tile.tile_id, block_id) in iq_blocks("ADC", q=True):
+            return      # Q of an I/Q pair: its I converter's NCO mixes both
         block = tile.blocks[block_id]
         if block_enabled:
-            block.MixerSettings['Freq'] = nco_freq_mhz
+            self._write_nco("ADC", tile, block_id, block, nco_freq_mhz)
             self._apply_mixer(block)
             logging.info(
                 f"ADC tile {tile.tile_id} ADC block {block_id} NCO frequency is set to {nco_freq_mhz} MHz!")
@@ -431,7 +486,9 @@ class MyRFdc:
         """Configure a single ADC block within a tile."""
         block_enabled = self.rfdc_status.get_adc_block_enb(
             tile.tile_id, block_id)
-        if block_enabled:
+        if block_enabled and (tile.tile_id, block_id) in iq_blocks("ADC", q=True):
+            self._config_q_block("ADC", tile, block_id, self.rfdc_cfg.adc_block_cfg['NyquistZone'])
+        elif block_enabled:
             block = tile.blocks[block_id]
             block.NyquistZone = self.rfdc_cfg.adc_block_cfg['NyquistZone']
             block.MixerSettings = self._block_mixer_cfg(

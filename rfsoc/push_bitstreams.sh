@@ -12,7 +12,8 @@
 #                    [/home/xilinx/jupyter_notebooks/uhd-rfsoc]
 #
 # The code reaches the board by git (a clone on the board); the bitstreams do
-# not (tens of MB each, gitignored). Every <board>_v49_*ch_qsfp*.bit and its .hwh
+# not (tens of MB each, gitignored). Every <board>_v49_*ch_qsfp*.bit and
+# <board>_v49iq_*ch_qsfp*.bit (I/Q->I/Q, Protocol §12) and its .hwh
 # in bit_dir goes to <remote_checkout>/rfsoc/server/, the daemon's default
 # --bitstream-dir, and is checked by md5 on both sides. Copies files only:
 # never loads a bitstream, never starts the daemon.
@@ -27,12 +28,12 @@ RDIR=${3:-/home/xilinx/jupyter_notebooks/uhd-rfsoc}
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=10"
 shopt -s nullglob
 files=()
-for bit in "$BIT_DIR"/*_v49_*ch_qsfp*.bit; do
+for bit in "$BIT_DIR"/*_v49_*ch_qsfp*.bit "$BIT_DIR"/*_v49iq_*ch_qsfp*.bit; do
     hwh=${bit%.bit}.hwh
     [[ -f $hwh ]] || { echo "missing $hwh (next to $bit)" >&2; exit 1; }
     files+=("$bit" "$hwh")
 done
-[[ ${#files[@]} -gt 0 ]] || { echo "no *_v49_*ch_qsfp*.bit in $BIT_DIR" >&2; exit 1; }
+[[ ${#files[@]} -gt 0 ]] || { echo "no *_v49_*ch_qsfp*.bit or *_v49iq_*ch_qsfp*.bit in $BIT_DIR" >&2; exit 1; }
 $SSH "$TARGET" "test -d '$RDIR/rfsoc/server'" || { echo "$TARGET:$RDIR is not a checkout of this repository (git clone it on the board first)" >&2; exit 1; }
 rsync -a -e "$SSH" "${files[@]}" "$TARGET:$RDIR/rfsoc/server/"
 names=$(for f in "${files[@]}"; do basename "$f"; done)

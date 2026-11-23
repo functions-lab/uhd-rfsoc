@@ -584,6 +584,8 @@ std::vector<std::string> dev_state::otw_offered(bool rx)
 
 int dev_state::nyquist_zone(bool rx, double hz) const
 {
+    if (rx ? rx_iq.load() : tx_iq.load()) // §12: a baseband offset, no zones
+        return 1;
     const double half = (rx ? adc_rate.load() : dac_rate.load()) / 2.0;
     if (half <= 0.0 or hz <= half) // fs/2 itself belongs to zone 1
         return 1;
@@ -598,6 +600,8 @@ void dev_state::apply_info(const uhd::device_addr_t& info)
     beat_slots_info = size_t(std::max(0LL, parse_ll(info.get("beat_slots", "0"), "info beat_slots")));
     bf              = info.get("bf", "0") == "1";
     rbf             = info.get("rbf", "0") == "1";
+    rx_iq           = info.get("rx_iq", "0") == "1";
+    tx_iq           = info.get("tx_iq", "0") == "1";
     default_spp     = size_t(parse_ll(info.get("spp", std::to_string(kDefaultSpp)), "spp"));
     mtu             = size_t(parse_ll(info.get("mtu", "9000"), "mtu"));
     adc_rate        = parse_double(info.get("adc_rate", "0"), "info adc_rate");

@@ -118,6 +118,36 @@ class Geometry:
         self.adc_fabric = {t: self._float(f"C_ADC{t}_Fabric_Freq") for t in adc_tiles}
         self.dac_fabric = {t: self._float(f"C_DAC{t}_Fabric_Freq") for t in dac_tiles}
         self.vop_mode = self.p.get("C_DAC_VOP_Mode", "0") in ("1", "true")
+        # the converter mode of every enabled slice (Protocol §12):
+        # (Mixer_Mode, Mixer_Type) as the IP numbers them -- Mixer_Mode 0 =
+        # Real->I/Q (ADC) / I/Q->Real (DAC), 1 = I/Q->I/Q; Mixer_Type 2 =
+        # fine, 3 = off (the Q converter of an I/Q->I/Q pair)
+        self.adc_mixer = {s: (self._int_or(f"C_ADC_Mixer_Mode{s[0]}{s[1]}", 0),
+                              self._int_or(f"C_ADC_Mixer_Type{s[0]}{s[1]}", 2))
+                          for s in self.adc_slices}
+        self.dac_mixer = {s: (self._int_or(f"C_DAC_Mixer_Mode{s[0]}{s[1]}", 0),
+                              self._int_or(f"C_DAC_Mixer_Type{s[0]}{s[1]}", 2))
+                          for s in self.dac_slices}
+
+    def api_block(self, kind: str, s: Tuple[int, int]) -> Tuple[int, int]:
+        """IP slice -> xrfdc API block (a dual ADC tile's slices 2k, 2k+1
+        are block k)."""
+        return (s[0], s[1] // 2) if kind == "adc" and self.dual_adc else s
+
+    def iq_blocks(self, kind: str) -> Tuple[set, set]:
+        """(I, Q): the xrfdc blocks of `kind` ('adc' / 'dac') compiled
+        I/Q->I/Q -- the pairs' I converters (mixer fine) and their Q
+        converters (mixer off, no digital path). Both empty on a real build."""
+        mix = self.adc_mixer if kind == "adc" else self.dac_mixer
+        i = {self.api_block(kind, s) for s, (m, t) in mix.items() if m == 1 and t != 3}
+        q = {self.api_block(kind, s) for s, (m, t) in mix.items() if m == 1 and t == 3}
+        return i, q
+
+    def _int_or(self, k, default):
+        try:
+            return self._int(k)
+        except (KeyError, ValueError):
+            return default
 
     def _raw(self, k):
         if k in self.p:
@@ -170,6 +200,12 @@ class Geometry:
             if abs(want - self.dac_fabric[t]) > 0.01:
                 bad.append(f"DAC{t}{b}: Fabric_Freq {self.dac_fabric[t]} != "
                            f"{self.dac_fs[t]/1e6}/{d}/({w}/2) = {want:.3f} MHz")
+        # I/Q->I/Q (§12): every I converter has its Q converter, block + 1
+        for kind in ("adc", "dac"):
+            i, q = self.iq_blocks(kind)
+            if {(t, b + 1) for t, b in i} != q:
+                bad.append(f"{kind.upper()} I/Q->I/Q pairs incomplete: I blocks "
+                           f"{sorted(i)}, Q blocks {sorted(q)} (Q = I + 1)")
         return bad
 
     def adc_spc(self, data_width: int) -> float:
@@ -202,7 +238,9 @@ class Geometry:
                 f"{self.adc_decim} width {self.adc_width} fabric {self.adc_fabric} "
                 f"PLL {self.adc_pll}; DAC slices {self.dac_slices} fs "
                 f"{self.fs_dac/1e6:.3f} MHz interp {self.dac_interp} PLL "
-                f"{self.dac_pll}; refclk {self.refclk} MHz; VOP {self.vop_mode}")
+                f"{self.dac_pll}; refclk {self.refclk} MHz; VOP {self.vop_mode}"
+                + "".join(f"; {k.upper()} I/Q->I/Q pairs {sorted(self.iq_blocks(k)[0])}"
+                          for k in ("adc", "dac") if self.iq_blocks(k)[0]))
 
 
 def _rfdc_params(ol) -> Tuple[str, Dict[str, str]]:
@@ -301,32 +339,57 @@ def _module_params(m) -> Dict[str, str]:
 # Bitstream variants (one per channel count and converter factor)
 # --------------------------------------------------------------------------
 
-# <board>_v49_<N>ch_qsfp[_<variant>]: N channels streamed over the 100G path
+# <board>_v49_<N>ch_qsfp[_<variant>] (real) and <board>_v49iq_<N>ch_qsfp[_..]
+# (I/Q->I/Q, §12): N channels streamed over the 100G path
 # (Board.bitstream_glob / bitstream_re, boards.py)
+
+def geo_iq(geo: Geometry) -> Tuple[bool, bool]:
+    """(rx_iq, tx_iq): the build's ADC / DAC side is I/Q->I/Q (§12)."""
+    return bool(geo.iq_blocks("adc")[0]), bool(geo.iq_blocks("dac")[0])
+
 
 def stream_slices(geo: Geometry, nch: int, board: Board
                   ) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
     """-> (rx, tx): the xrfdc (tile, block) of the ADC and of the DAC of UHD
-    channels 0..nch-1 (boards.py; ZCU216: tile c // 4, block c % 4, §9).
+    channels 0..nch-1 (boards.py; ZCU216: tile c // 4, block c % 4, §9; a
+    direction the build compiled I/Q->I/Q, §12: the pairs' I converters).
     RuntimeError unless the compiled design enables every IP slice they need:
-    the DAC slice and the ADC slice(s) -- I and Q, on a dual ADC tile."""
-    if not 1 <= nch <= board.max_channels:
-        raise RuntimeError(f"{nch} channels: not in 1..{board.max_channels} "
-                           f"on {board.name}")
+    the DAC slice and the ADC slice(s) -- I and Q, on a dual ADC tile --
+    and, I/Q->I/Q, each channel's I converter paired with its Q converter."""
+    rx_iq, tx_iq = geo_iq(geo)
+    for rx, iq in ((True, rx_iq), (False, tx_iq)):
+        if iq and not board.has_iq(rx):
+            raise RuntimeError(f"the build is I/Q->I/Q on the {'ADC' if rx else 'DAC'} "
+                               f"side, where the {board.name} has no I/Q pair")
+    most = board.channels_max(rx_iq, tx_iq)
+    if not 1 <= nch <= most:
+        raise RuntimeError(f"{nch} channels: not in 1..{most} on {board.name}"
+                           f"{' (I/Q->I/Q)' if rx_iq or tx_iq else ''}")
     if geo.dual_adc != board.dual_adc:
         raise RuntimeError(f"the .hwh says {'dual' if geo.dual_adc else 'quad'} "
                            f"RF-ADC tiles, the {board.name} has "
                            f"{'dual' if board.dual_adc else 'quad'} ones: a build "
                            f"for another board")
-    want_adc = [s for c in range(nch) for s in board.adc_slices(c)]
-    want_dac = [board.dac_slice(c) for c in range(nch)]
+    want_adc = [s for c in range(nch) for s in board.adc_slices(c, rx_iq)]
+    want_dac = [board.dac_slice(c, tx_iq) for c in range(nch)]
     miss_adc = [s for s in want_adc if s not in geo.adc_slices]
     miss_dac = [s for s in want_dac if s not in geo.dac_slices]
     if miss_adc or miss_dac:
         raise RuntimeError(f"{nch}-channel stream needs ADC slices {want_adc} and "
                            f"DAC slices {want_dac}; not enabled: ADC {miss_adc} "
                            f"DAC {miss_dac}")
-    return [board.adc_block(c) for c in range(nch)], want_dac
+    rx = [board.adc_block(c, rx_iq) for c in range(nch)]
+    for kind, iq, chans, q_of in (("adc", rx_iq, rx, board.adc_q_block),
+                                  ("dac", tx_iq, want_dac, board.dac_q_slice)):
+        if not iq:
+            continue
+        i_set, q_set = geo.iq_blocks(kind)
+        for c, blk in enumerate(chans):
+            if blk not in i_set or q_of(c) not in q_set:
+                raise RuntimeError(f"channel {c}: {kind.upper()} {blk} + {q_of(c)} is not "
+                                   f"an I/Q->I/Q pair of the build (I {sorted(i_set)}, "
+                                   f"Q {sorted(q_set)})")
+    return rx, want_dac
 
 
 def _core_int(cores: Dict[str, Dict[str, str]], core: str, key: str) -> Optional[int]:
@@ -350,7 +413,12 @@ class Variant:
     depth, and whether it has a TX beamformer (tx_beamformer, N_CH = N) and
     an RX beamformer (rx_beamformer, N_CH = N). Two rates of one N can have
     different tick rates (4ch: 2.5 GHz at 625 MS/s, 5.0 GHz at 1250 MS/s).
-    A .hwh without the cores gets backend.TICK_STEP."""
+    A .hwh without the cores gets backend.TICK_STEP.
+
+    The converter mode (§12) is the .hwh's too (geo_iq): rx_iq / tx_iq, and
+    mode "iq" when either side is I/Q->I/Q, else "real"; a name of the other
+    mode (<board>_v49iq_ vs <board>_v49_) is refused. Builds of the two modes
+    coexist: (mode, N, rate) is a build's identity (mkey)."""
 
     def __init__(self, bitstream: str, geo: Geometry, nch: Optional[int] = None,
                  cores: Optional[Dict[str, Dict[str, str]]] = None,
@@ -363,8 +431,14 @@ class Variant:
         cores = cores or {}
         self.nch = int(nch if nch is not None
                        else (self.board.name_channels(self.name) or 1))
+        self.rx_iq, self.tx_iq = geo_iq(geo)
+        self.mode = "iq" if self.rx_iq or self.tx_iq else "real"
+        named = self.board.name_mode(self.name)
+        if named is not None and named != self.mode:
+            raise RuntimeError(f"named as a {named} build, but its RFDC is "
+                               f"{'I/Q->I/Q' if self.mode == 'iq' else 'real (Real->I/Q, I/Q->Real)'}")
         self.rx_blocks, self.tx_slices = stream_slices(geo, self.nch, self.board)
-        adc_sl = [s for c in range(self.nch) for s in self.board.adc_slices(c)]
+        adc_sl = [s for c in range(self.nch) for s in self.board.adc_slices(c, self.rx_iq)]
         spc = {geo.adc_spc(geo.adc_width[s]) for s in adc_sl}
         dac_spc = {geo.dac_width[s] / 2.0 for s in self.tx_slices}
         if len(spc) != 1 or spc != dac_spc:
@@ -468,7 +542,13 @@ class Variant:
 
     @property
     def key(self) -> Tuple[int, float]:
+        """(N, rate): the build's identity within its mode."""
         return (self.nch, self.rate)
+
+    @property
+    def mkey(self) -> Tuple[str, int, float]:
+        """(mode, N, rate): the build's identity among every installed one."""
+        return (self.mode, self.nch, self.rate)
 
     def __repr__(self):
         return (f"{self.name}: {self.nch} ch, F={self.factor}"
@@ -479,7 +559,10 @@ class Variant:
                 f"tick_rate {self.tick_rate / 1e6:g} MHz ({self.tick_step} tick(s)/slot, "
                 f"TICK_STEP from {self.tick_step_from}), TX beamformer "
                 f"{'yes' if self.has_bf else 'no'}, RX beamformer "
-                f"{'yes' if self.has_rbf else 'no'}")
+                f"{'yes' if self.has_rbf else 'no'}"
+                + ("" if self.mode == "real" else
+                   f", I/Q->I/Q {'RX' if self.rx_iq else ''}{'+' if self.rx_iq and self.tx_iq else ''}"
+                   f"{'TX' if self.tx_iq else ''}"))
 
 
 def load_variant(bitstream: str, nch: Optional[int] = None,
@@ -522,14 +605,15 @@ def load_variant(bitstream: str, nch: Optional[int] = None,
 
 def scan_bitstreams(directory: str, extra: Tuple[str, ...] = (),
                     board: Optional[Board] = None) -> List[Variant]:
-    """Every <board>_v49_<N>ch_qsfp*.bit of `board` (default ZCU216) in
-    `directory` with a usable .hwh next
-    to it (plus `extra` bitstreams, which win the (N, rate) they share),
-    sorted by channel count, then highest rate first. Unusable files are
-    logged and skipped. Each build keeps its own tick rate. Two builds of one
-    (N, rate) -- a template retuned to another build's rate -- resolve to
-    the one that carries more wire formats there (a 1024-bit beat carries
-    sc8 only), else the first."""
+    """Every <board>_v49_<N>ch_qsfp*.bit and <board>_v49iq_<N>ch_qsfp*.bit
+    of `board` (default ZCU216) in `directory` with a usable .hwh next
+    to it (plus `extra` bitstreams, which win the (mode, N, rate) they
+    share), sorted real builds first, then by channel count, then highest
+    rate first. Unusable files are logged and skipped. Each build keeps its
+    own tick rate. Two builds of one (mode, N, rate) -- a template retuned
+    to another build's rate -- resolve to the one that carries more wire
+    formats there (a 1024-bit beat carries sc8 only), else the first. A real
+    and an I/Q->I/Q build of the same (N, rate) are both kept (§12)."""
     paths = [os.path.abspath(p) for p in extra]
     extras = set(paths)
     board = board or get_board(None)
@@ -538,7 +622,7 @@ def scan_bitstreams(directory: str, extra: Tuple[str, ...] = (),
             continue
         if os.path.abspath(p) not in paths:
             paths.append(os.path.abspath(p))
-    by_key: Dict[Tuple[int, float], Variant] = {}
+    by_key: Dict[Tuple[str, int, float], Variant] = {}
 
     def nfmt(v: Variant) -> int:
         return sum(link_problem(f, v.nch, v.rate, v.beat_bits, d) is None
@@ -551,19 +635,19 @@ def scan_bitstreams(directory: str, extra: Tuple[str, ...] = (),
             continue
         # a retunable build is one variant per run-time factor (§8)
         for v in [v0] + [v0.at_factor(f) for f in v0.run_factors() if f != v0.factor]:
-            old = by_key.get(v.key)
+            old = by_key.get(v.mkey)
             if old is not None:
                 if old.bitstream not in extras and nfmt(v) > nfmt(old):
                     log.info("%s F=%d replaces %s F=%d for %d ch x %.17g S/s (more "
                              "wire formats)", v.name, v.factor, old.name, old.factor,
                              v.nch, v.rate)
-                    by_key[v.key] = v
+                    by_key[v.mkey] = v
                 else:
                     log.warning("bitstream variant skipped: %s F=%d gives %d ch x %.17g "
                                 "S/s like %s", v.name, v.factor, v.nch, v.rate, old.name)
                 continue
-            by_key[v.key] = v
-    return sorted(by_key.values(), key=lambda v: (v.nch, -v.rate))
+            by_key[v.mkey] = v
+    return sorted(by_key.values(), key=lambda v: (v.mode != "real", v.nch, -v.rate))
 
 
 # --------------------------------------------------------------------------
@@ -622,9 +706,10 @@ class HwBackend(Backend):
         self._user_rx_gain: Dict[int, float] = {}
         self._user_tx_gain: Dict[int, float] = {}
         # last NCO frequency of every channel ever tuned (any build), so a
-        # channel-count switch gives each channel of the new build its value
-        self._rx_freq_mem: Dict[int, float] = {}
-        self._tx_freq_mem: Dict[int, float] = {}
+        # channel-count switch gives each channel of the new build its value;
+        # per direction and converter mode (_fmem): a carrier of a real build
+        # is no baseband offset of an I/Q->I/Q one (§12)
+        self._freq_mem: Dict[Tuple[str, bool], Dict[int, float]] = {}
         # the Nyquist zone each channel was last tuned into: a channel is
         # warned about when it enters a zone beyond the first (zone_warning)
         self._nco_zone: Dict[Tuple[str, int], int] = {}
@@ -636,13 +721,15 @@ class HwBackend(Backend):
 
         self._import_libs(lib_root)
 
-        # builds ((N, rate) -> Variant); the loaded one must be among them
+        # builds, per converter mode (§12): mode -> ((N, rate) -> Variant);
+        # self.variants is the loaded mode's. The loaded one must be among them.
         bitstream = os.path.abspath(bitstream)
-        self.variants: Dict[Tuple[int, float], Variant] = {
-            v.key: v for v in (variants or [])}
+        self._by_mode: Dict[str, Dict[Tuple[int, float], Variant]] = {}
+        for v in (variants or []):
+            self._vmap(v.mode)[v.key] = v
         # (a retunable bitstream is one variant per run-time factor: the
         # overlay comes up at its built one)
-        initial = next((v for v in self.variants.values()
+        initial = next((v for m in self._by_mode.values() for v in m.values()
                         if os.path.realpath(v.bitstream) == os.path.realpath(bitstream)
                         and v.factor == v.built_factor), None)
         if initial is None:
@@ -652,19 +739,21 @@ class HwBackend(Backend):
                 # no readable .hwh here: serve the geometry the overlay reports
                 log.warning("%s; its rate is taken from the loaded overlay", e)
         if initial is not None:
-            other = self.variants.get(initial.key)
+            vm = self._vmap(initial.mode)
+            other = vm.get(initial.key)
             if other is not None and other.bitstream != initial.bitstream:
                 log.warning("%s replaces %s for %d ch x %.17g S/s (it is the one "
                             "loaded)", initial.name, other.name, initial.nch,
                             initial.rate)
-            self.variants[initial.key] = initial
+            vm[initial.key] = initial
             # its run-time factors (§8) are its rates too, and win over other
             # bitstreams of the same rate: they retune instead of reloading
             for f in initial.run_factors():
                 if f != initial.factor:
                     v = initial.at_factor(f)
-                    self.variants[v.key] = v
-        for v in sorted(self.variants.values(), key=lambda v: (v.nch, -v.rate)):
+                    vm[v.key] = v
+        for v in sorted((v for m in self._by_mode.values() for v in m.values()),
+                        key=lambda v: (v.mode != "real", v.nch, -v.rate)):
             log.info("bitstream variant %r%s", v, "  <- initial" if v is initial else "")
 
         self._bring_up(bitstream, load=load, rx_freqs=None, tx_freqs=None,
@@ -673,6 +762,31 @@ class HwBackend(Backend):
         # without a readable .hwh, _bring_up described the build from the
         # overlay's own ip_dict
         self.variants.setdefault(self.variant.key, self.variant)
+
+    # -- builds per converter mode (§12) -------------------------------------------
+    def _vmap(self, mode: str) -> Dict[Tuple[int, float], Variant]:
+        """(N, rate) -> Variant of the installed builds of `mode`."""
+        return self._by_mode.setdefault(mode, {})
+
+    @property
+    def variants(self) -> Dict[Tuple[int, float], Variant]:
+        """The loaded mode's builds: rate and channel changes stay in it;
+        set_channels(n, mode) is the one way to another mode."""
+        return self._vmap(self.mode)
+
+    def modes(self) -> Dict[str, List[int]]:
+        return {m: sorted({n for n, _ in vm}) for m, vm in sorted(self._by_mode.items()) if vm}
+
+    def _fmem(self, kind: str, iq: bool) -> Dict[int, float]:
+        """The NCO frequencies last set per channel, of a direction in a mode."""
+        return self._freq_mem.setdefault((kind, bool(iq)), {})
+
+    def _default_freq(self, kind: str, iq: bool) -> float:
+        """An untuned channel's NCO: --rx-freq / --tx-freq for a carrier
+        (real), 0 (no offset) for an I/Q->I/Q baseband (§12)."""
+        if iq:
+            return 0.0
+        return self._default_rx_freq if kind == "rx" else self._default_tx_freq
 
     def _import_libs(self, lib_root: Optional[str]) -> None:
         lib_root = lib_root or find_lib_root(os.path.dirname(os.path.abspath(__file__)))
@@ -753,24 +867,44 @@ class HwBackend(Backend):
         # every one of them.) rx_chans / tx_chans are xrfdc (tile, block).
         nch = variant.nch if variant is not None else (
             self.board.name_channels(bitstream) or 1)
+        # §12: the converter mode is the compiled RFDC's. I/Q->I/Q: rx_chans /
+        # tx_chans are the pairs' I converters (the stream, the NCO), and
+        # *_q_chans their Q converters (analog only: gain, Nyquist zone)
+        self.rx_iq, self.tx_iq = geo_iq(self.geo)
         self.rx_chans, self.tx_chans = stream_slices(self.geo, nch, self.board)
+        self.rx_q_chans = ([self.board.adc_q_block(c) for c in range(nch)]
+                           if self.rx_iq else [])
+        self.tx_q_chans = ([self.board.dac_q_slice(c) for c in range(nch)]
+                           if self.tx_iq else [])
         self.num_channels = nch
         if variant is None:
             variant = Variant(bitstream, self.geo, nch, _overlay_cores(self.ol),
                               self.board)
         # the build in effect: tick_step / tick_rate / beat / beamformer
         self.variant = variant
-        rx_freqs = [(rx_freqs[ch] if rx_freqs and ch < len(rx_freqs) else rx_freq)
-                    for ch in range(self.num_rx)]
-        tx_freqs = [(tx_freqs[ch] if tx_freqs and ch < len(tx_freqs) else tx_freq)
-                    for ch in range(self.num_tx)]
+        rx_freqs = [(rx_freqs[ch] if rx_freqs and ch < len(rx_freqs)
+                     else (0.0 if self.rx_iq else rx_freq)) for ch in range(self.num_rx)]
+        tx_freqs = [(tx_freqs[ch] if tx_freqs and ch < len(tx_freqs)
+                     else (0.0 if self.tx_iq else tx_freq)) for ch in range(self.num_tx)]
 
         # RfdcTask's NCOs, for every enabled block (it wants DAC >= 0 >= ADC
-        # within fs/2: the first-zone alias). The streamed channels get their
-        # own, zone included, from _program_nco after MTS.
+        # within fs/2: the first-zone alias; 0 on an I/Q->I/Q side). The
+        # streamed channels get their own, zone included, from _program_nco
+        # after MTS.
         _z, _p, rx_fold = nyquist_plan(rx_freqs[0], self.adc_rate)
         _z, _p, tx_fold = nyquist_plan(tx_freqs[0], self.dac_rate)
+        if self.rx_iq:
+            rx_fold = 0.0
+        if self.tx_iq:
+            tx_fold = 0.0
+        adc_i, adc_q = self.geo.iq_blocks("adc")
+        dac_i, dac_q = self.geo.iq_blocks("dac")
         NEW_CONFIG = {
+            # §12: the I/Q->I/Q pairs (C2C on the I converter, the Q converter
+            # analog only, rfsoc_lib.rfdc.iq_blocks); empty on a real build --
+            # always written, RFDC_CONFIG outlives a reload
+            "ADCC2CBlocks": sorted(adc_i), "ADCC2CQBlocks": sorted(adc_q),
+            "DACC2CBlocks": sorted(dac_i), "DACC2CQBlocks": sorted(dac_q),
             "RefClockForPLL": self.geo.refclk,
             # with RefClockForPLL, the LMK04828 + LMX2594 clock plan RfdcTask
             # programs (rfsoc_lib.clocks.clock_plan)
@@ -887,6 +1021,10 @@ class HwBackend(Backend):
         self._rx_gain = [self._read_dsa_gain(ch) for ch in range(self.num_rx)]
         self._tx_gain = [self._read_vop_gain(ch) for ch in range(self.num_tx)]
         self._streaming_cfg = None
+        if self.rx_iq or self.tx_iq:
+            pr(f"[+] I/Q->I/Q (§12): RX {'pairs ' + str([f'{t}{b}+{q}' for (t, b), (_, q) in zip(self.rx_chans, self.rx_q_chans)]) if self.rx_iq else 'real'}"
+               f", TX {'pairs ' + str([f'{t}{b}+{q}' for (t, b), (_, q) in zip(self.tx_chans, self.tx_q_chans)]) if self.tx_iq else 'real'}"
+               f"; tuning = the NCO offset in -fs/2 .. fs/2")
         pr(f"[+] {self.fpga_name}: {self.num_channels} channel(s) "
            f"{[f'{t}{b}' for t, b in self.rx_chans]} at {self.samp_rate / 1e6:g} "
            f"MS/s each (F={self.rx_decim}, {self.beat_bits}-bit beat, "
@@ -900,8 +1038,8 @@ class HwBackend(Backend):
     def rates_for(self, n):
         return sorted((r for k, r in self.variants if k == int(n)), reverse=True)
 
-    def channel_counts(self):
-        return sorted({n for n, _ in self.variants})
+    def channel_counts(self, mode: Optional[str] = None):
+        return sorted({n for n, _ in self._vmap(mode or self.mode)})
 
     def _cur(self) -> Optional[Variant]:
         v = getattr(self, "variant", None)
@@ -993,11 +1131,14 @@ class HwBackend(Backend):
     # -- run-time factor (§8) ------------------------------------------------------
     def _enabled_blocks(self) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
         """xrfdc (tile, block) of every enabled ADC and DAC (all of them get
-        the factor: one AXIS clock drives them all), minus unpowered tiles."""
+        the factor: one AXIS clock drives them all), minus unpowered tiles
+        and minus the Q converters of I/Q->I/Q pairs (§12: no digital path,
+        the pair's factor is its I converter's)."""
         masked = set(self.board.masked_tiles)
         adc = sorted({self.board.api_block(s) for s in self.geo.adc_slices
-                      if s[0] not in masked})
-        dac = sorted({s for s in self.geo.dac_slices if s[0] not in masked})
+                      if s[0] not in masked} - self.geo.iq_blocks("adc")[1])
+        dac = sorted({s for s in self.geo.dac_slices if s[0] not in masked}
+                     - self.geo.iq_blocks("dac")[1])
         return adc, dac
 
     def _read_fab_words(self) -> Dict[Tuple[str, int, int], int]:
@@ -1083,15 +1224,20 @@ class HwBackend(Backend):
         pr(f"[t] converter clock measured {meas:.4f} MHz (timekeeper; want "
            f"{v.fabric_mhz:g}); F={f} on every enabled block; MTS locked")
 
-    def _switch_channels(self, n: int) -> None:
-        # that channel count's DEFAULT build: the sc16-max one (the highest
-        # rate whose sc16 stream fits 100GbE), not the fastest -- the top
-        # rates of the 4-16ch templates stream only with otw=sc8 (Protocol §9)
-        v = self.variants[(n, default_rate(n, self.rates_for(n)))]
+    def _switch_channels(self, n: int, mode: Optional[str] = None) -> None:
+        # that channel count's DEFAULT build in `mode` (default: the loaded
+        # one): the sc16-max one (the highest rate whose sc16 stream fits
+        # 100GbE), not the fastest -- the top rates of the 4-16ch templates
+        # stream only with otw=sc8 (Protocol §9)
+        mode = mode or self.mode
+        vm = self._vmap(mode)
+        rates = sorted((r for k, r in vm if k == int(n)), reverse=True)
+        v = vm[(n, default_rate(n, rates))]
         old = self.variant
-        self._switch_to(v, f"CHANNEL CHANGE {old.nch} -> {v.nch} channel(s) "
-                           f"({v.rate / 1e6:g} MS/s each)",
-                        f"channel change to {v.nch}")
+        what = "CHANNEL CHANGE" if mode == old.mode else "MODE CHANGE"
+        self._switch_to(v, f"{what} {old.nch} ({old.mode}) -> {v.nch} ({v.mode}) "
+                           f"channel(s) ({v.rate / 1e6:g} MS/s each)",
+                        f"channel change to {v.nch} ({v.mode})")
 
     def _switch_to(self, v: Variant, banner: str, what: str) -> None:
         """Load build `v` and redo the FULL bring-up, then restore what the
@@ -1117,6 +1263,11 @@ class HwBackend(Backend):
                f"fabric {v.fabric_mhz:g} MHz) and redoing the full bring-up; "
                f"streaming stops ====")
             state = self._quiesce()
+            if v.mode != old.mode:
+                # §12: channel c is another converter (pair) in the other
+                # mode, so the gains set for it do not carry over
+                state["rx_gain"], state["tx_gain"] = {}, {}
+                self._user_rx_gain, self._user_tx_gain = {}, {}
             try:
                 self._reload(v, state)
             except Exception as e:
@@ -1170,8 +1321,10 @@ class HwBackend(Backend):
     def _reload(self, v: Variant, state: dict) -> None:
         # drop the old overlay's drivers before PYNQ reprograms the PL
         self.eth = self.my = self.rfdc_t = self.ol = self.bf = self.rbf = None
-        rx_freqs = [self._rx_freq_mem.get(c, self._default_rx_freq) for c in range(v.nch)]
-        tx_freqs = [self._tx_freq_mem.get(c, self._default_tx_freq) for c in range(v.nch)]
+        rx_freqs = [self._fmem("rx", v.rx_iq).get(c, self._default_freq("rx", v.rx_iq))
+                    for c in range(v.nch)]
+        tx_freqs = [self._fmem("tx", v.tx_iq).get(c, self._default_freq("tx", v.tx_iq))
+                    for c in range(v.nch)]
         base = v if v.factor == v.built_factor else v.at_factor(v.built_factor)
         self._bring_up(v.bitstream, load=True, rx_freqs=rx_freqs,
                        tx_freqs=tx_freqs,
@@ -1227,6 +1380,17 @@ class HwBackend(Backend):
     def _dac_block(self, ch):
         t, b = self.tx_chans[ch]
         return self.my.dac_tiles[t], b, self.my.dac_tiles[t].blocks[b]
+
+    def _pair_blocks(self, kind, ch):
+        """The xrfdc blocks of channel ch's converter(s): [the one], or on an
+        I/Q->I/Q side [I, Q] (§12: gains and Nyquist zone apply to both)."""
+        blk = (self._adc_block(ch) if kind == "rx" else self._dac_block(ch))[2]
+        q_chans = self.rx_q_chans if kind == "rx" else self.tx_q_chans
+        if not q_chans:
+            return [blk]
+        t, b = q_chans[ch]
+        tiles = self.my.adc_tiles if kind == "rx" else self.my.dac_tiles
+        return [blk, tiles[t].blocks[b]]
 
     def _mts_lock(self, attempts: int = MTS_ATTEMPTS, after_clkwiz_reset=None,
                   after_dac_reset=None) -> Dict[str, object]:
@@ -1324,11 +1488,17 @@ class HwBackend(Backend):
                 blk_id = self.board.api_block(s_) if kind == "ADC" else s_
                 blocks.setdefault(blk_id, set()).add(int(f_))
             masked = set(self.board.masked_tiles)
+            i_blocks, q_blocks = self.geo.iq_blocks(kind.lower())
+            C2C = getattr(getattr(self, "_xrfdc", None), "MIXER_MODE_C2C", 1)
             for (t, b) in sorted(blocks):
                 ch = (f" ch{chans.index((t, b))}" if (t, b) in streamed
                       else " (not streamed)")
                 wants = blocks[(t, b)]
                 want = min(wants)
+                if (t, b) in q_blocks:
+                    lines.append(f"{kind} {t}{b}: Q converter of the I/Q pair {t}{b - 1} "
+                                 f"(no digital path: its factor and NCO are {t}{b - 1}'s)")
+                    continue
                 if t in masked:
                     lines.append(f"{kind} {t}{b}{ch}: not read, tile unpowered on "
                                  f"the {self.board.name} (compiled {want})")
@@ -1349,9 +1519,16 @@ class HwBackend(Backend):
                 except Exception as e:
                     mix, nz = f"? ({e})", "?"
                 lines.append(f"{kind} {t}{b}{ch}: {fac} {got} (expected {want}) "
-                             f"NyquistZone {nz} NCO {mix.get('Freq') if isinstance(mix, dict) else mix} MHz")
+                             f"NyquistZone {nz} NCO {mix.get('Freq') if isinstance(mix, dict) else mix} MHz"
+                             + (f" MixerMode {mix.get('MixerMode')} (C2C = {C2C}) FineMixerScale "
+                                f"{mix.get('FineMixerScale')}"
+                                if (t, b) in i_blocks and isinstance(mix, dict) else ""))
                 if int(got) != int(want):
                     factor_errors[f"{kind}{t}{b}"] = f"{fac} {got} != expected {want}"
+                # §12: an I/Q pair's I block must mix complex to complex
+                if (t, b) in i_blocks and (not isinstance(mix, dict) or mix.get("MixerMode") != C2C):
+                    factor_errors[f"{kind}{t}{b}"] = (f"MixerMode {mix.get('MixerMode') if isinstance(mix, dict) else mix} "
+                                                      f"!= C2C ({C2C}) on the I block of an I/Q pair")
         out = {
             "tiles": tiles, "factor_errors": factor_errors,
             "adc_clock_ok": all(v["ok"] for k, v in tiles.items() if k.startswith("ADC")),
@@ -1382,30 +1559,41 @@ class HwBackend(Backend):
     nco_phase_reset = "all"
 
     def _program_nco(self, kind, ch, hz):
-        """Write one channel's NCO (and Nyquist zone); -> the frequency."""
+        """Write one channel's NCO (and Nyquist zone); -> the frequency.
+        I/Q->I/Q (§12): hz is the NCO offset itself, in -fs/2 .. fs/2 (no
+        zone, Nyquist zone 1), with the same signs: a baseband tone at +hz
+        comes out at DC on RX, DC goes out at +hz on TX."""
         lo, hi = self.rx_freq_range(ch) if kind == "rx" else self.tx_freq_range(ch)
         fs = self.adc_rate if kind == "rx" else self.dac_rate
         f = coerce_nco(min(hi, max(lo, float(hz))), fs, hi)
-        # the carrier of any zone folded into [-fs/2, fs/2], so the driver
-        # writes it as it is (nyquist_plan: its own fold mirrors even zones)
-        zone, parity, folded = nyquist_plan(f, fs)
+        iq = self._iq(kind)
+        if iq:
+            zone, parity, folded = 1, 1, f
+        else:
+            # the carrier of any zone folded into [-fs/2, fs/2], so the driver
+            # writes it as it is (nyquist_plan: its own fold mirrors even zones)
+            zone, parity, folded = nyquist_plan(f, fs)
         tile, b, blk = self._adc_block(ch) if kind == "rx" else self._dac_block(ch)
         with self._lock:
-            blk.NyquistZone = parity
+            for blk_ in self._pair_blocks(kind, ch):
+                blk_.NyquistZone = parity
             if kind == "rx":
                 # rfsoc_lib convention (real->I/Q): ADC NCO = -f
                 self.my.config_adc_nco(tile, b, -folded / 1e6)
             else:
                 self.my.config_dac_nco(tile, b, folded / 1e6)
-        if self._nco_zone.get((kind, ch), 1) != zone:
+        if iq:
+            pass
+        elif self._nco_zone.get((kind, ch), 1) != zone:
             self._nco_zone[(kind, ch)] = zone
             msg = zone_warning(kind, ch, f, fs)
             if msg:
                 log.warning("%s", msg)
         if kind == "rx":
-            self._rx_freq[ch] = self._rx_freq_mem[ch] = f
+            self._rx_freq[ch] = f
         else:
-            self._tx_freq[ch] = self._tx_freq_mem[ch] = f
+            self._tx_freq[ch] = f
+        self._fmem(kind, iq)[ch] = f
         return f
 
     def reset_nco_phases(self, kind, chans):
@@ -1504,12 +1692,13 @@ class HwBackend(Backend):
         self._user_rx_gain[ch] = float(db)     # re-applied after a reload
         atten = min(DSA_MAX_DB, max(0.0, -float(db)))
         atten = round(atten / DSA_STEP_DB) * DSA_STEP_DB
-        blk = self._adc_block(ch)[2]
+        blks = self._pair_blocks("rx", ch)      # I/Q->I/Q: I and Q alike (§12)
         with self._lock:
-            cur = blk.DSA
-            blk.DSA = {"DisableRTS": cur.get("DisableRTS", 0),
-                       "Attenuation": float(atten)}
-            self._rx_gain[ch] = -float(blk.DSA["Attenuation"]) + 0.0
+            for blk in blks:
+                cur = blk.DSA
+                blk.DSA = {"DisableRTS": cur.get("DisableRTS", 0),
+                           "Attenuation": float(atten)}
+            self._rx_gain[ch] = -float(blks[0].DSA["Attenuation"]) + 0.0
         return self._rx_gain[ch]
 
     def get_rx_gain(self, ch):
@@ -1544,10 +1733,11 @@ class HwBackend(Backend):
         if not self.geo.vop_mode:
             return 0.0
         self._user_tx_gain[ch] = float(db)
-        blk = self._dac_block(ch)[2]
+        blks = self._pair_blocks("tx", ch)      # I/Q->I/Q: I and Q alike (§12)
         with self._lock:
-            blk.SetDACVOP(vop_ua_for_gain(float(db)))
-            self._tx_gain[ch] = gain_for_vop_ua(self._output_curr_ua(blk))
+            for blk in blks:
+                blk.SetDACVOP(vop_ua_for_gain(float(db)))
+            self._tx_gain[ch] = gain_for_vop_ua(self._output_curr_ua(blks[0]))
         return self._tx_gain[ch]
 
     def get_tx_gain(self, ch):

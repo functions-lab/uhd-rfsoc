@@ -35,6 +35,13 @@ only caller of the bring-up; `README.md` maps the modules).
   characterised. `RFDC_CONFIG['NCOEventSource'] = "SYSREF"` applies
   mixer updates on a SYSREF edge instead of per tile (groundwork for
   cross-tile NCO phase, Protocol §3d); the daemon does not set it.
+- **I/Q->I/Q pairs (Protocol §12) are configuration.** `rfdc.iq_blocks`
+  reads `RFDC_CONFIG['ADCC2CBlocks']` / `['DACC2CBlocks']` (the pairs' I
+  blocks: mixer C2C at scale 0.7) and `['ADCC2CQBlocks']` /
+  `['DACC2CQBlocks']` (their Q blocks: no digital path, so no mixer,
+  factor, QMC or NCO write -- only the Nyquist zone). The driver counts a Q
+  block as enabled (its analog path), so every block loop must ask
+  `iq_blocks` first. The daemon writes all four keys at every bring-up.
 - `clk_wiz.mmcm_exact` must give the same (D, M, O) the FPGA build's
   `v49_clk_exact` gives (`fpga/boards/`): a factor the MMCM cannot make
   exactly from the build's PL clock is not offered.

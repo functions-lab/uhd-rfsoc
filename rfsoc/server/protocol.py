@@ -61,6 +61,10 @@ class Session:
 
 # -- argument parsing -----------------------------------------------------------
 
+# the converter modes of set_channels mode= (Protocol §12)
+MODES = ("real", "iq")
+
+
 def _int(s: str, name: str, lo: Optional[int] = None, hi: Optional[int] = None) -> int:
     try:
         v = int(s, 10)
@@ -315,6 +319,13 @@ class ControlCore:
               ("rate_otw", ",".join(f"{fmt_float(r)}:" + "+".join(self._rate_formats(r))
                                     for r in rates)),
               ("channel_counts", ",".join(str(n) for n in self.be.channel_counts())),
+              # §12: the loaded build's converter mode, per direction, and
+              # every installed mode with its channel counts
+              ("mode", self.be.mode),
+              ("rx_iq", 1 if self.be.rx_iq else 0),
+              ("tx_iq", 1 if self.be.tx_iq else 0),
+              ("modes", ",".join(f"{m}:" + "+".join(str(n) for n in ns)
+                                 for m, ns in self.be.modes().items())),
               ("spp", self._spp), ("mtu", MTU),
               ("data_mac", self.data_mac),
               ("tx_buf_words", self.be.tx_buf_words),
@@ -420,28 +431,36 @@ class ControlCore:
         return "OK"
 
     def _set_channels(self, s, a):
-        """set_channels <N> [otw=<fmt>] -> OK <N> <tick_rate>. Reloads the
-        FPGA (seconds, like a rate change, §8) to that N's default (sc16-max)
-        build when N is not the loaded build's, or when it is but at a rate
-        the current otw cannot carry; otherwise keeps the loaded build.
+        """set_channels <N> [otw=<fmt>] [mode=real|iq] -> OK <N> <tick_rate>.
+        Reloads the FPGA (seconds, like a rate change, §8) to that N's
+        default (sc16-max) build in the converter mode (§12; absent = real)
+        when N or the mode is not the loaded build's, or when they are but at
+        a rate the current otw cannot carry; otherwise keeps the loaded build.
         otw= declares the client's format first (it becomes the current
         otw), so a client streaming sc8 keeps a build loaded at an sc8-only
         rate instead of switching to the sc16 default and back again."""
-        if len(a) not in (1, 2):
-            raise ProtocolError("usage: set_channels <N> [otw=<fmt>]")
+        if not 1 <= len(a) <= 3:
+            raise ProtocolError("usage: set_channels <N> [otw=<fmt>] [mode=real|iq]")
         n = _int(a[0], "channel count", 1)
-        if len(a) == 2:
-            if not a[1].startswith("otw=") or a[1][4:] not in vrt.OTW_CODE:
-                raise ProtocolError(f"bad option '{a[1]}' (want otw="
-                                    f"{'|'.join(vrt.OTW_FORMATS)})")
-            self._otw_pref = a[1][4:]
-        if (n == self.be.num_channels and link_problem(
+        mode, otw = "real", None
+        for opt in a[1:]:
+            if opt.startswith("otw=") and opt[4:] in vrt.OTW_CODE:
+                otw = opt[4:]
+            elif opt.startswith("mode=") and opt[5:] in MODES:
+                mode = opt[5:]
+            else:
+                raise ProtocolError(f"bad option '{opt}' (want otw="
+                                    f"{'|'.join(vrt.OTW_FORMATS)} or mode="
+                                    f"{'|'.join(MODES)})")
+        if otw is not None:
+            self._otw_pref = otw
+        if (n == self.be.num_channels and mode == self.be.mode and link_problem(
                 self._otw_pref, n, self.be.samp_rate, direction="tx")):
             # this N is loaded, but at a rate the current otw cannot carry
             # (an sc8-only rate left by an earlier client): its default build
             self.be.set_rate(self.be.default_rate())
         base = self._time_base()
-        n, tick = self.be.set_channels(n)
+        n, tick = self.be.set_channels(n, mode)
         self._reloaded(base)
         self._spp = vrt.round_spp(self._spp, self.be.slot_granule)
         self._drop_unfit_setups()

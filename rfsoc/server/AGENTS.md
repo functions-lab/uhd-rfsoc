@@ -85,7 +85,22 @@ in the log):
 
 ### Builds and rates (Protocol §8, §9)
 
-`scan_bitstreams` reads every `<board>_v49_<N>ch_qsfp*.bit` with a `.hwh`
+Converter modes (Protocol §12): real and I/Q->I/Q builds
+(`<board>_v49iq_<N>ch_qsfp*`) are scanned together and kept apart: a
+`Variant`'s mode (`rx_iq` / `tx_iq`) comes from the `.hwh`'s mixer
+parameters (`Geometry.iq_blocks`: Mixer_Mode 1, Mixer_Type fine = the
+pair's I block, off = its Q block), its name must say the same, its
+identity is `mkey` = (mode, N, rate). `HwBackend` keeps one (N, rate) map
+per mode (`_by_mode`; `variants` is the loaded mode's), so rate and
+channel changes stay in the loaded mode and `set_channels N mode=` is the
+one way across. On an I/Q side `rx_chans` / `tx_chans` are the pairs' I
+blocks (stream, factor, NCO, phase reset, readback) and `rx_q_chans` /
+`tx_q_chans` their Q blocks (DSA / VOP and Nyquist zone only: no digital
+path; `_enabled_blocks` and the readback leave them out); `rfsoc_lib`
+gets the pairs as `RFDC_CONFIG['ADCC2CBlocks']` etc. (written at every
+bring-up, empty on a real build).
+
+`scan_bitstreams` reads every `<board>_v49[iq]_<N>ch_qsfp*.bit` with a `.hwh`
 in `--bitstream-dir` (default: this directory): N from the name; from the
 `.hwh` F, fs and its reference, the fabric clock and Data_Width of every
 enabled slice (the ADC and DAC slices of channels 0..N-1 must be enabled),
@@ -132,6 +147,15 @@ can carry in the client's formats is refused before anything is reloaded.
 
 ## Choices made where the Protocol is silent
 
+* I/Q->I/Q side (§12): `set_<dir>_freq` is the NCO offset itself,
+  clamped to -fs/2 .. fs/2 (`Backend.rx_freq_range`), NCO = -f (RX) / +f
+  (TX), Nyquist zone 1, no zone warning; an untuned channel starts at 0 Hz
+  (`--rx-freq` / `--tx-freq` are carriers of real builds). NCO frequencies
+  (`_fmem`) and §3b DSP parts (`_dsp_mem`) are kept per direction and mode;
+  client-set gains are dropped when a reload changes the mode. Each NCO
+  write on an I block rewrites its whole mixer as C2C at scale 0.7
+  (`rfdc.MyRFdc._write_nco`: the DAC tile reset in MTS restores the
+  compiled mixer), and `_readback` refuses an I block not in C2C.
 * `set_rx_freq`: NCO = `-g`, g = f folded by multiples of fs into
   [-fs/2, fs/2] (`backend.nyquist_plan`; the sign is rfsoc_lib's real -> I/Q
   convention), `set_tx_freq`: NCO = `g`; the block's Nyquist zone parity from

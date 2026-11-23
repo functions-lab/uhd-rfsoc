@@ -75,7 +75,7 @@ fi
 echo "[3] bitstreams in $SRV"
 n=0
 shopt -s nullglob
-for bit in "$SRV"/*_v49_*ch_qsfp*.bit; do
+for bit in "$SRV"/*_v49*_*ch_qsfp*.bit; do
     if [ -f "${bit%.bit}.hwh" ]; then echo "    $(basename "$bit")"; n=$((n + 1)); else echo "    $(basename "$bit"): no .hwh next to it (skipped by the daemon)"; fi
 done
 if [ "$n" = 0 ]; then
