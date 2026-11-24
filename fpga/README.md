@@ -65,7 +65,10 @@ make BOARD=zcu216 list                  # every build: built, TIMING-FAIL or - (
 ```
 
 A template takes about 25 minutes on a 12-core machine. By default two
-builds run at once (`MAXPAR=2`) with 6 threads each (`JOBS=6`).
+builds run at once (`MAXPAR=2`) with 6 threads each (`JOBS=6`), but never two
+in synthesis, the memory peak (`JOBS` IP syntheses of ~2 GB each): a further
+build starts only once the running ones are in implementation and
+`MIN_MEM_GB=16` GB of memory are available.
 
 | target or option | what it does |
 |---|---|

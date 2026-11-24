@@ -10,12 +10,21 @@
 #                    Protocol §12) and named <board>_v49iq_...
 #   FS=<MS/s>        only the builds at that converter rate
 #   ONLY=<regex>     only the builds whose name matches
-#   MAXPAR=2         builds at a time (each needs ~10-16 GB of RAM)
+#   MAXPAR=2         builds at a time
 #   MIN_FREE_GB=12   start the next build only with this much disk free
+#   MIN_MEM_GB=16    ... and with this much memory available (MemAvailable)
 #   JOBS=6           Vivado threads per build
 #   SKIP_EXISTING=1  skip a build whose .bit is already in bitstreams/
 #   V49_OUT=<dir>    output directory instead of fpga/build/<board> (the
 #                    Makefile sets it per PYNQ version, flow/versions.sh builddir)
+#
+# Memory: a build's peak is its synthesis, which runs up to JOBS out-of-context
+# IP syntheses at once (~2 GB each, ~16 GB at JOBS=8); its implementation is
+# one process (~4 GB). Two synthesis peaks at once exhausted 30 GB (the
+# kernel killed builds), so a further build starts only once every running
+# build is past synthesis (its impl_1 has begun) and MIN_MEM_GB is free:
+# one build's synthesis then overlaps the others' implementations only.
+# STEP=bd needs no gate (minutes, one process).
 #
 # Each build's Vivado project is deleted when it exits (the bitstream, .hwh and
 # reports are copied out first; V49_KEEP_PROJ=1 keeps projects). Logs:
@@ -27,7 +36,7 @@ BOARD=${1:?usage: ladder.sh <board> [STEP]}
 STEP=${2:-bit}
 LIST=$FPGA/boards/$BOARD/builds.txt
 [ -f "$LIST" ] || { echo "no $LIST" >&2; exit 2; }
-MAXPAR=${MAXPAR:-2}; MIN_FREE_GB=${MIN_FREE_GB:-12}; JOBS=${JOBS:-6}
+MAXPAR=${MAXPAR:-2}; MIN_FREE_GB=${MIN_FREE_GB:-12}; MIN_MEM_GB=${MIN_MEM_GB:-16}; JOBS=${JOBS:-6}
 OUT=${V49_OUT:-$FPGA/build/$BOARD}; LOGS=$OUT/logs; mkdir -p "$LOGS"; OUT=$(cd "$OUT" && pwd)
 export V49_OUT=$OUT
 
@@ -38,6 +47,15 @@ name_of() {
     echo "${BOARD}_v49${m/real/}_${n}ch_qsfp_f${f}_fs${fs/./p}"
 }
 free_gb() { df -BG --output=avail "$OUT" | tail -1 | tr -dc 0-9; }
+mem_gb() { awk '/^MemAvailable:/ { print int($2 / 1048576) }' /proc/meminfo; }
+# every running build past synthesis: its impl_1 run has begun (Vivado's
+# .vivado.begin.rst in the run directory; synth_1 precedes it)
+past_synth() {
+    local k
+    for k in "${!PID[@]}"; do
+        [ -e "$OUT/${k}_proj/${k}_proj.runs/impl_1/.vivado.begin.rst" ] || return 1
+    done
+}
 
 # the selected builds, "N F fs mode strategy" each
 SEL=()
@@ -71,7 +89,7 @@ run_one() {
         echo "exit $rc" >> "$LOGS/$name.log"
     ) &
     PID[$name]=$!
-    echo "$(date +%T) start $name${strategy:+ ($strategy)} (free $(free_gb) GB)"
+    echo "$(date +%T) start $name${strategy:+ ($strategy)} (free $(free_gb) GB disk, $(mem_gb) GB memory)"
 }
 
 for b in "${SEL[@]}"; do
@@ -82,7 +100,12 @@ for b in "${SEL[@]}"; do
     fi
     while :; do
         reap
-        [ "${#PID[@]}" -lt "$MAXPAR" ] && [ "$(free_gb)" -ge "$MIN_FREE_GB" ] && break
+        if [ "${#PID[@]}" -lt "$MAXPAR" ] && [ "$(free_gb)" -ge "$MIN_FREE_GB" ]; then
+            # the first build always; a further one only past every running
+            # build's synthesis peak, with memory to spare (header)
+            [ "${#PID[@]}" -eq 0 ] || [ "$STEP" = bd ] && break
+            past_synth && [ "$(mem_gb)" -ge "$MIN_MEM_GB" ] && break
+        fi
         sleep 30
     done
     run_one "$n" "$f" "$fs" "$mode" "$strategy"
