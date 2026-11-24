@@ -74,12 +74,17 @@
 # iq-template: the same templates in I/Q->I/Q mode (Protocol §12; build.tcl
 # mode iq, named zcu216_v49iq_...): one channel = one I/Q converter pair, so
 # 1, 2, 4 or 8 channels; a channel's stream and the rows are the real ones'.
+# 2ch fs 2457.6 is marginal in the 322 MHz CMAC domain (udp_player paths,
+# routing-dominated): 2021.1 misses with the default (-0.090 ns) and closes
+# with Performance_ExtraTimingOpt (+0.038); 2022.1 closes with the default;
+# 2024.1 misses with the default (-0.011) and with ExtraTimingOpt (-0.092)
+# and closes with Performance_Explore (+0.046: make ... STRATEGY=Performance_Explore).
 1  2  2500   iq-template
 2  2  2500   iq-template
 4  2  2500   iq-template Performance_ExtraTimingOpt
 8  4  2500   iq-template Performance_ExtraTimingOpt
 1  2  2457.6 iq-template
-2  2  2457.6 iq-template
+2  2  2457.6 iq-template Performance_ExtraTimingOpt
 4  2  2457.6 iq-template Performance_ExtraTimingOpt
 8  4  2457.6 iq-template Performance_ExtraTimingOpt
 1  2  2400   iq-template
