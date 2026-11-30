@@ -2,7 +2,7 @@
 """design_hb.py -- the half-band of every rate stage (rx_rate / tx_rate).
 
 One ÷2 (RX) / ×2 (TX) stage below the RFDC's F = 40 (design:
-docs/superpowers/specs/2026-11-17-low-rate-fir-design.md). Every stage is
+fpga/ip/src/uhd_ip/AGENTS.md "Low-rate chains"). Every stage is
 "final quality", so one filter serves them all:
 
   passband  0 .. 0.4 x the output rate (0.2 of the input rate), ripple <= 0.05 dB

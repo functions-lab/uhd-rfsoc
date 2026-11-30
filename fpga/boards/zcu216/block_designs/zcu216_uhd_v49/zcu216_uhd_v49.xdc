@@ -47,7 +47,7 @@ set_property IOSTANDARD LVCMOS18 [get_ports {sfp_tx_disable_b[*]}]
 set_clock_groups -asynchronous -group [get_clocks -include_generated_clocks sfp_refclk]
 
 # ---- the low-rate chains (eth100g/rx_rate, tx_rate and their FIR Compiler
-# cells; design docs/superpowers/specs/2026-11-17-low-rate-fir-design.md).
+# cells; design fpga/ip/src/uhd_ip/AGENTS.md "Low-rate chains").
 # They run on the converter clock at every factor, but their output is used
 # only at the RFDC's F = 40, where that clock is <= 62.5 MHz (<= 1/4 of the
 # templates' 300-312.5 MHz it is timed at); the daemon never selects a depth
