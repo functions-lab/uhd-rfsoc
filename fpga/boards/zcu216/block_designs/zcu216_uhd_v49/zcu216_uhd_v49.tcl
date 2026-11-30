@@ -115,7 +115,7 @@ proc v49_tx_buffer {} {
 }
 
 # ---- the low-rate chains (rates below the RFDC's F = 40; design
-# docs/superpowers/specs/2026-11-17-low-rate-fir-design.md). Every stage is a
+# fpga/ip/src/uhd_ip/AGENTS.md "Low-rate chains"). Every stage is a
 # polyphase half-band: eth100g/rx_rate and tx_rate (fpga/ip/src/uhd_ip/src)
 # around FIR Compiler cells rx_fir_<i>_<g> / tx_fir_<i>_<g> (stage i = 1
 # next to the RFDC, instance g of G), the 32-tap odd branch of

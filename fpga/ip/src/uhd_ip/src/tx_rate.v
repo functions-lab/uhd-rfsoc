@@ -1,7 +1,7 @@
 // tx_rate -- the TX low-rate chain's hub: the player's beat -> K FIR
-// Compiler ×2 stages -> the DAC beat (rates below the RFDC's F = 40; design
-// docs/superpowers/specs/2026-11-17-low-rate-fir-design.md, arithmetic
-// fpga/ip/src/uhd_ip/rate/LANES.md, model sim/check_rate.py).
+// Compiler ×2 stages -> the DAC beat (rates below the RFDC's F = 40;
+// design and arithmetic fpga/ip/src/uhd_ip/AGENTS.md "Low-rate chains",
+// model sim/check_rate.py).
 //
 //   s_axis  (aclk) the channel-major beat from the player / beamformer,
 //                  N_CH x SPC slots (channel c sample s at slot c*SPC + s).

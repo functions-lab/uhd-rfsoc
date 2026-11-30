@@ -1,6 +1,6 @@
 """eth100g/rx_rate of the chained v49 builds: the depth of the low-rate
 chains (rates fs / 40 / 2^k below the RFDC's F = 40; design
-docs/superpowers/specs/2026-11-17-low-rate-fir-design.md).
+fpga/ip/src/uhd_ip/AGENTS.md "Low-rate chains").
 
 Register map and datapath: fpga/ip/src/uhd_ip/src/rx_rate.v (header;
 packaged as user.org:uhd:rx_rate:1.0), AXI-Lite at 0x8009_0000. tx_rate takes

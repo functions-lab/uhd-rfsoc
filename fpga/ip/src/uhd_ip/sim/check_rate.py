@@ -2,7 +2,7 @@
 """check_rate.py -- bit-exact model of the low-rate chains (rx_rate / tx_rate)
 and the checks of their xsim runs (tb_rx_rate.sv / tb_tx_rate.sv).
 
-The arithmetic (fpga/ip/src/uhd_ip/rate/LANES.md): every stage is the
+The arithmetic (fpga/ip/src/uhd_ip/AGENTS.md "Low-rate chains"): every stage is the
 half-band h of rate/rate_hb.coe (N = 4J - 1 taps, J = 16: 63; centre
 65536 = 2^16, the integers x 2^17) in polyphase form:
 

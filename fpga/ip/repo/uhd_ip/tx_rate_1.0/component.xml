@@ -1090,7 +1090,7 @@
         <spirit:parameters>
           <spirit:parameter>
             <spirit:name>viewChecksum</spirit:name>
-            <spirit:value>39cf0677</spirit:value>
+            <spirit:value>34a8292a</spirit:value>
           </spirit:parameter>
         </spirit:parameters>
       </spirit:view>
@@ -1106,7 +1106,7 @@
         <spirit:parameters>
           <spirit:parameter>
             <spirit:name>viewChecksum</spirit:name>
-            <spirit:value>39cf0677</spirit:value>
+            <spirit:value>34a8292a</spirit:value>
           </spirit:parameter>
         </spirit:parameters>
       </spirit:view>
@@ -2955,7 +2955,7 @@
       <spirit:file>
         <spirit:name>src/tx_rate.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
-        <spirit:userFileType>CHECKSUM_39cf0677</spirit:userFileType>
+        <spirit:userFileType>CHECKSUM_34a8292a</spirit:userFileType>
         <spirit:userFileType>IMPORTED_FILE</spirit:userFileType>
       </spirit:file>
     </spirit:fileSet>
@@ -3016,12 +3016,12 @@
       <xilinx:definitionSource>package_project</xilinx:definitionSource>
       <xilinx:vendorDisplayName>uhd-rfsoc</xilinx:vendorDisplayName>
       <xilinx:coreRevision>1</xilinx:coreRevision>
-      <xilinx:coreCreationDateTime>2026-11-18T16:54:24Z</xilinx:coreCreationDateTime>
+      <xilinx:coreCreationDateTime>2026-11-30T20:32:13Z</xilinx:coreCreationDateTime>
     </xilinx:coreExtensions>
     <xilinx:packagingInfo>
       <xilinx:xilinxVersion>2021.1</xilinx:xilinxVersion>
       <xilinx:checksum xilinx:scope="busInterfaces" xilinx:value="cc6750c3"/>
-      <xilinx:checksum xilinx:scope="fileGroups" xilinx:value="b69588cd"/>
+      <xilinx:checksum xilinx:scope="fileGroups" xilinx:value="227e22b2"/>
       <xilinx:checksum xilinx:scope="ports" xilinx:value="2d634181"/>
       <xilinx:checksum xilinx:scope="hdlParameters" xilinx:value="ec659f69"/>
       <xilinx:checksum xilinx:scope="parameters" xilinx:value="04e76f19"/>

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The low-rate chains in the daemon (design
-docs/superpowers/specs/2026-11-17-low-rate-fir-design.md): rate points
+fpga/ip/src/uhd_ip/AGENTS.md "Low-rate chains"): rate points
 fs/40/2^k of a build whose .hwh has eth100g/rx_rate + tx_rate, the retune
 order, the clock measurement at depth k, the register driver. The builds
 are the published bitstreams' .hwh (bitstreams/ submodule); a "new" build is
