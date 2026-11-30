@@ -11,7 +11,7 @@ source "$VIVADO_ROOT/settings64.sh"
 HERE=$PWD
 # ZCU216 1/2/4/8/16 ch (SPC 4 4 4 2 1, K 5), RFSoC 4x2 1/2 ch (SPC 8, and 4
 # for 2ch at fs 5000; K 6)
-GEOMS=${GEOMS:-"1:4:5:1 2:4:5:1 4:4:5:1 8:2:5:1 16:1:5:2 1:8:6:1 2:8:6:1 2:4:6:1"}
+GEOMS=${GEOMS:-"1:4:5:1 2:4:5:1 4:4:5:1 8:2:5:1 16:1:5:2 1:8:6:1 2:8:6:1 2:4:6:1 4:4:6:1 8:2:6:1"}
 python3 check_rate.py selftest > /dev/null
 fail=0
 for d in ${DIR:-rx tx}; do
