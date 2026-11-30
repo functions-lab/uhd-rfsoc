@@ -192,6 +192,7 @@ module udp_player #(
     input  wire         adc_clk,
     input  wire         adc_aresetn,
     input  wire [63:0]  adc_time,
+    input  wire         adc_tick,         // udp_streamer's: adc_time advances at this edge (1 if unconnected)
     input  wire [M_WIDTH-1:0] s_axis_dma_tdata,
     input  wire         s_axis_dma_tvalid,
     output wire         s_axis_dma_tready,
@@ -1145,7 +1146,13 @@ module udp_player #(
                          (WIDE && !is8_d);
     wire         adv   = !src_d || m_axis_dac_tready;
     // t_cmp is the tick of the beat that the decision made in this cycle
-    // puts on m_axis_dac (one output register, one register on adc_time).
+    // puts on m_axis_dac: the adc_time of the cycle it is taken in, one
+    // beat after this cycle's adc_time. Registered from the previous cycle's
+    // adc_time and adc_tick (udp_streamer: adc_time advances at that edge):
+    // + 2 beats when it advances (always, at every rate the RFDC alone makes:
+    // the original "two beats of pipeline"), + 1 behind the low-rate chains'
+    // idle cycles, where adc_time advances one cycle in 2^k and the DAC side
+    // takes a beat one cycle in 2^k.
     wire         t_hit  = (w_tsf < t_cmp4);
     wire         t_late = (w_tsf < t_cmp);
 
@@ -1164,8 +1171,8 @@ module udp_player #(
     always @(posedge adc_clk) begin
         fl_tog_d_q  <= fl_tog_d;
         clr_tog_d_q <= clr_tog_d;
-        t_cmp  <= adc_time + 2 * BEAT_TICKS;      // two beats of pipeline
-        t_cmp4 <= adc_time + 3 * BEAT_TICKS;      // end of that beat
+        t_cmp  <= adc_time + (adc_tick ? 2 * BEAT_TICKS : BEAT_TICKS);
+        t_cmp4 <= adc_time + (adc_tick ? 3 * BEAT_TICKS : 2 * BEAT_TICKS);   // end of that beat
         ev_wr  <= 1'b0;
 
         if (!adc_aresetn || !tx_rstn_d)  fl_cnt_d <= 8'd255;
