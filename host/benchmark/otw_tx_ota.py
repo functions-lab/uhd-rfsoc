@@ -124,15 +124,20 @@ rx = np.zeros((n, a.nsamps), dtype=np.complex64)
 
 def capture(key):
     s = tx_stream(key)
-    t0 = usrp.get_time_now().get_real_secs() + 0.1
+    # start times in whole ticks, RX exactly lead samples after TX: two float
+    # times can round apart by a tick (now + 0.1 s is a half tick at 1.953125
+    # MS/s), which turns the TX -> RX offset, and the tone phases, by a sample
+    tick = usrp.get_master_clock_rate()
+    tps = int(round(tick / rate))
+    t0 = int(round((usrp.get_time_now().get_real_secs() + 0.1) * tick))
     cmd = uhd.types.StreamCMD(uhd.types.StreamMode.num_done)
     cmd.num_samps = a.nsamps
     cmd.stream_now = False
-    cmd.time_spec = uhd.types.TimeSpec(t0 + lead / rate)
+    cmd.time_spec = uhd.types.TimeSpec.from_ticks(t0 + lead * tps, tick)
     rxs.issue_stream_cmd(cmd)
     md = uhd.types.TXMetadata()
     md.start_of_burst, md.end_of_burst, md.has_time_spec = True, True, True
-    md.time_spec = uhd.types.TimeSpec(t0)
+    md.time_spec = uhd.types.TimeSpec.from_ticks(t0, tick)
     buf = tx_fc32 if key[1] == "fc32" else tx_sc16
     if s.send(buf, md, 1.0) != ntx:
         raise RuntimeError("TX burst not accepted")
