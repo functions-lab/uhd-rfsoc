@@ -7,11 +7,26 @@
 //                  N_CH x SPC slots (channel c sample s at slot c*SPC + s).
 //   m_axis  (aclk) the DAC beat. DEPTH 0: s_axis itself, tready passed
 //                  through (combinational: today's path). DEPTH k: the
-//                  samples interpolated by 2^k; s_axis takes one beat per
-//                  2^k cycles in steady state, m_axis_tvalid is high every
-//                  cycle (zero beats until the chain has filled, and on an
-//                  underrun, which STATUS-like counters in the testbench
-//                  catch: the player always offers a beat).
+//                  samples interpolated by 2^k; s_axis takes one beat every
+//                  2^k cycles exactly, on a strobe counted from the chain's
+//                  release (below), m_axis_tvalid is high every cycle (zero
+//                  beats until the chain has filled, and on an underrun,
+//                  which the testbench catches: the player always offers a
+//                  beat).
+//
+// The take strobe. The stages' FIRs pull their input irregularly whenever
+// one runs below a sample per clock (gaps of 4..11 cycles at 2^k = 8), so
+// taking s_axis on their demand moved a beat's take against the
+// timekeeper's tick (rx_rate's output, released on the same cycle, one per
+// 2^k cycles) by up to a beat, differently for each burst: the player's
+// timed start then landed a beat early or late. s_axis is taken on the
+// strobe only, into an 8-beat FIFO the unpacker drains on the stages'
+// demand; a demand on an empty FIFO gets a zero beat (the chain's start-up
+// fill, and the FIFO then keeps the jitter's slack). Take j of a release is
+// thus at a fixed cycle, and leaves for the DAC at a fixed cycle: one TX ->
+// RX delay per depth (sim/tb_rate_loop.sv). A strobe that finds s_axis
+// without a beat takes a zero beat; one that finds the FIFO full takes
+// nothing (the DAC stopped: back-pressure as before).
 //   m_st<i>g<g> / s_st<i>g<g>  stage i (1 = next to the RFDC), FIR
 //                  instance g: as rx_rate's, the same FIR configuration
 //                  (the 32-tap odd branch of the half-band at
@@ -197,13 +212,33 @@ module tx_rate #(
             end
         ub_od = ub >> (16 * L * VEC(depth) * ub_i);
     end
-    wire ub_take = (depth != 4'd0) && !crst && s_axis_tvalid && (!ub_ov || (ub_n == 4'd1 && ub_or));
+    // the take strobe and the FIFO (header): ub_ph counts 2^depth cycles from
+    // the release
+    reg  [6:0]      ub_ph;
+    reg  [SMAX-1:0] ubq [0:7];
+    reg  [2:0]      ubq_wp, ubq_rp;
+    reg  [3:0]      ubq_n;
+    wire            ubq_wr = (depth != 4'd0) && !crst && (ub_ph == 7'd0) && !ubq_n[3];
+    wire            ub_take = (depth != 4'd0) && !crst && (!ub_ov || (ub_n == 4'd1 && ub_or));
+    wire            ubq_rd = ub_take && (ubq_n != 4'd0);
+    always @(posedge aclk) begin
+        if (crst) begin ub_ph <= 7'd0; ubq_wp <= 3'd0; ubq_rp <= 3'd0; ubq_n <= 4'd0; end
+        else begin
+            ub_ph <= (ub_ph + 7'd1) & ((7'd1 << depth) - 7'd1);
+            if (ubq_wr) begin
+                ubq[ubq_wp] <= s_axis_tvalid ? beat_sm : {SMAX{1'b0}};
+                ubq_wp <= ubq_wp + 3'd1;
+            end
+            if (ubq_rd) ubq_rp <= ubq_rp + 3'd1;
+            ubq_n <= ubq_n + (ubq_wr ? 4'd1 : 4'd0) - (ubq_rd ? 4'd1 : 4'd0);
+        end
+    end
     always @(posedge aclk) begin
         if (crst) begin ub_n <= 4'd0; ub_i <= 4'd0; end
-        else if (ub_take) begin ub <= beat_sm; ub_n <= ub_w; ub_i <= 4'd0; end
+        else if (ub_take) begin ub <= ubq_rd ? ubq[ubq_rp] : {SMAX{1'b0}}; ub_n <= ub_w; ub_i <= 4'd0; end
         else if (ub_ov && ub_or) begin ub_n <= ub_n - 4'd1; ub_i <= ub_i + 4'd1; end
     end
-    assign s_axis_tready = (depth == 4'd0) ? m_axis_tready : ub_take;
+    assign s_axis_tready = (depth == 4'd0) ? m_axis_tready : ubq_wr;
 
     genvar gi, gg, gs;
     generate

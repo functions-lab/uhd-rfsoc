@@ -14,9 +14,9 @@
 VIVADO_ROOT ?= $(or $(patsubst %/bin/vivado,%,$(realpath $(shell command -v vivado 2>/dev/null))),/tools/Xilinx/Vivado/2021.1)
 VIVADO      := $(VIVADO_ROOT)/bin/vivado
 
-.PHONY: all sim sim-streamer sim-player sim-fmt sim-max sim-wide sim-interleave sim-bf sim-rbf sim-arb sim-gap sim-rate package ooc clean
+.PHONY: all sim sim-streamer sim-player sim-fmt sim-max sim-wide sim-interleave sim-bf sim-rbf sim-arb sim-gap sim-rate sim-loop package ooc clean
 
-all: sim sim-fmt sim-max sim-wide sim-interleave sim-bf sim-rbf sim-arb sim-gap sim-rate
+all: sim sim-fmt sim-max sim-wide sim-interleave sim-bf sim-rbf sim-arb sim-gap sim-rate sim-loop
 
 # sc16 regression: S_WIDTH/M_WIDTH 128/256/512 x TICK_STEP 1/2
 sim: sim-streamer sim-player
@@ -71,6 +71,13 @@ sim-gap:
 # sim/check_rate.py (DIR=rx|tx, GEOMS="N:SPC:K:G ...", RATE_NIN=<samples>)
 sim-rate:
 	VIVADO_ROOT=$(VIVADO_ROOT) DIR="$(or $(DIR),rx tx)" RATE_NIN=$(or $(RATE_NIN),256) sim/run_sim_rate.sh
+
+# the chains' TX -> RX timing end to end: udp_player -> tx_slice -> tx_rate ->
+# loop -> rx_rate -> udp_streamer, real FIR stages; every timed burst of every
+# chain release, with and without stream_setup_tx between bursts, at one delay
+# (sim/run_sim_loop.sh: LOOPS, TOGGLES)
+sim-loop:
+	VIVADO_ROOT=$(VIVADO_ROOT) sim/run_sim_loop.sh
 
 sim-interleave:
 	VIVADO_ROOT=$(VIVADO_ROOT) sim/run_sim_interleave.sh

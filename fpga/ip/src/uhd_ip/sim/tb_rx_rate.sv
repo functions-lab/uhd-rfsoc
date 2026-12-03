@@ -214,7 +214,21 @@ module tb_rx_rate #(parameter int N_CH = 1, parameter int SPC = 4, parameter int
 
     // ---- dumps
     int fd = 0, nin_d = 0, nout_d = 0, cur = -1;
-    bit stall_seen = 0;
+    bit stall_seen = 0, aper_seen = 0;
+    // the output cadence at depth cur > 0 (= udp_streamer's adc_tick): after
+    // the first half of the run, one output every 2^cur cycles exactly
+    longint cyc = 0, lo = -1;
+    int og_lo = 1 << 30, og_hi = 0;
+    always @(posedge aclk) cyc <= cyc + 1;
+    always @(posedge aclk) begin
+        if (fd != 0 && !dut.crst && m_tvalid && cur > 0) begin
+            if (lo >= 0 && nout_d >= NIN / 2) begin
+                if (cyc - lo < og_lo) og_lo <= cyc - lo;
+                if (cyc - lo > og_hi) og_hi <= cyc - lo;
+            end
+            lo <= cyc;
+        end
+    end
     always @(posedge aclk) begin
         if (fd != 0 && !dut.crst && s_tvalid && nin_d < NIN * (1 << cur)) begin
             for (int s = 0; s < SPC; s++)
@@ -257,9 +271,15 @@ module tb_rx_rate #(parameter int N_CH = 1, parameter int SPC = 4, parameter int
             $fclose(fd); fd = 0;
             axi_rd(16'h10, rd);
             $display("DEPTH %0d: in %0d out %0d STATUS %h", d, nin_d, nout_d, rd);
+            if (d > 0) begin
+                $display("TICKS %0d: output gaps %0d..%0d (2^d = %0d)", d, og_lo, og_hi, 1 << d);
+                if (og_lo != (1 << d) || og_hi != (1 << d)) aper_seen = 1;
+            end
+            og_lo = 1 << 30; og_hi = 0; lo = -1;
             if (rd[1:0] != 0) stall_seen = 1;
         end
         if (stall_seen) $display("ASSERT_RX_NO_STALL FAIL"); else $display("ASSERT_RX_NO_STALL ok");
+        if (aper_seen) $display("ASSERT_RX_PERIODIC FAIL"); else $display("ASSERT_RX_PERIODIC ok");
         $finish;
     end
 endmodule
