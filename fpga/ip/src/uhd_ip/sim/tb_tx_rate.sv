@@ -179,11 +179,51 @@ module tb_tx_rate #(parameter int N_CH = 1, parameter int SPC = 4, parameter int
             s_tdata[32*(c*SPC+s) + 16 +: 16] = smp(n + s, 2*c + 1);
         end
     int fd = 0, nin_d = 0, nout_d = 0, cur = 0, und = 0;
-    bit filled = 0, feeding = 0;
+    // depth cur > 0: s_axis is taken one beat in 2^cur cycles exactly (the
+    // take strobe, tx_rate header); the beats enter the stages through its
+    // FIFO, a stage demand on an empty FIFO getting a zero beat. The model's
+    // input is what the stages take: logged at the unpacker (queue q = the
+    // taken beats, a fill = zeros). ASSERT_TX_PERIODIC: takes 2^cur cycles
+    // apart, no fill after the first 64 takes of a release (on hardware it
+    // would be inside a burst), the FIFO never full.
+    longint cyc = 0, lt = -1;
+    int g_lo = 1 << 30, g_hi = 0, nfill = 0, late_fill = 0, nstrobe = 0, qmax = 0;
+    bit [SPC*N_CH*32-1:0] q [$];
+    bit [SPC*N_CH*32-1:0] bt;           // module scope: an automatic in the always block hangs xsim 2022.1
+    always @(posedge aclk) cyc <= cyc + 1;
+    bit filled = 0, feeding = 0, aper = 0;
     wire real_out = (cur == 0) ? m_tvalid : dut.out_v[1];
     always @(posedge aclk) begin
+        if (s_tvalid && s_tready && !dut.crst && cur > 0) begin
+            if (feeding && lt >= 0) begin
+                if (cyc - lt < g_lo) g_lo <= cyc - lt;
+                if (cyc - lt > g_hi) g_hi <= cyc - lt;
+            end
+            lt <= cyc;
+            nstrobe <= nstrobe + 1;
+            q.push_back(s_tdata);
+        end
+        if (fd != 0 && !dut.crst && cur > 0 && dut.ub_take) begin
+            bt = '0;
+            if (dut.ubq_rd) begin
+                if (q.size() == 0) $fatal(1, "FIFO read without a take");
+                bt = q.pop_front();
+            end else begin
+                if (nfill > 64) $fatal(1, "tx_rate: %0d zero fills at depth %0d (stages take faster than the strobe)", nfill, cur);
+                nfill <= nfill + 1;
+                if (nstrobe > 64) late_fill <= late_fill + 1;
+            end
+            for (int s = 0; s < SPC; s++)
+                for (int c = 0; c < N_CH; c++) begin
+                    $fwrite(fd, "I %0d %0d\n", 2*c,     $signed(bt[32*(c*SPC+s) +: 16]));
+                    $fwrite(fd, "I %0d %0d\n", 2*c + 1, $signed(bt[32*(c*SPC+s) + 16 +: 16]));
+                end
+        end
+        if (!dut.crst && cur > 0 && dut.ubq_n > qmax) qmax <= dut.ubq_n;
+        if (dut.crst) begin q.delete(); lt <= -1; nstrobe <= 0; end
         if (s_tvalid && s_tready) begin
-            if (fd != 0 && !dut.crst && nin_d < NIN) begin
+            if (cur > 0 && fd != 0 && !dut.crst && nin_d < NIN) nin_d <= nin_d + SPC;
+            else if (fd != 0 && !dut.crst && nin_d < NIN) begin
                 for (int s = 0; s < SPC; s++)
                     for (int c = 0; c < N_CH; c++) begin
                         $fwrite(fd, "I %0d %0d\n", 2*c,     $signed(s_tdata[32*(c*SPC+s) +: 16]));
@@ -221,8 +261,15 @@ module tb_tx_rate #(parameter int N_CH = 1, parameter int SPC = 4, parameter int
             repeat (400 + 64 * (1 << d)) @(posedge aclk);
             $fclose(fd); fd = 0;
             $display("DEPTH %0d: in %0d out %0d underruns %0d", d, nin_d, nout_d, und);
+            if (d > 0) begin
+                $display("TAKES %0d: gaps %0d..%0d (2^d = %0d), start-up fills %0d, later fills %0d, FIFO max %0d",
+                         d, g_lo, g_hi, 1 << d, nfill, late_fill, qmax);
+                if (g_lo != (1 << d) || g_hi != (1 << d) || late_fill != 0 || qmax > 7) aper = 1;
+            end
+            g_lo = 1 << 30; g_hi = 0; lt = -1; nfill = 0; late_fill = 0; nstrobe = 0; qmax = 0;
         end
         if (und) $display("ASSERT_TX_CONTINUOUS FAIL (%0d)", und); else $display("ASSERT_TX_CONTINUOUS ok");
+        if (aper) $display("ASSERT_TX_PERIODIC FAIL"); else $display("ASSERT_TX_PERIODIC ok");
         $finish;
     end
 endmodule

@@ -19,7 +19,7 @@ touching `src/`.
     `run_sim_rbf.sh` (RX beamformer), `run_sim_arb.sh` (axis_pkt_arb against
     its previous skid-buffer form `sim/axis_pkt_arb_skid_ref.v`, every port
     every cycle). Make targets: `sim sim-fmt sim-max sim-wide sim-interleave
-    sim-bf sim-rbf sim-arb sim-gap sim-rate` (`all` runs them all).
+    sim-bf sim-rbf sim-arb sim-gap sim-rate sim-loop` (`all` runs them all).
   - `GAP=g` [`GPH=p`] on `run_sim.sh` / `run_sim_player.sh` (`sim-gap`): the
     streamer's tvalid, the player's adc_time and DAC tready one cycle in 2^g,
     as behind the low-rate chains at depth g. A testbench process added for
@@ -28,7 +28,15 @@ touching `src/`.
   - `run_sim_rate.sh` (`sim-rate`): `rx_rate` / `tx_rate` with their real FIR
     Compiler stages (`rate_fir_ip.tcl`: a project per geometry), every depth,
     bit-exact against `check_rate.py` (whose `selftest` checks the filter
-    spec).
+    spec), and the cadence: RX one output, TX one take, every 2^k cycles
+    (`ASSERT_RX_PERIODIC` / `ASSERT_TX_PERIODIC`, "Timed start at depth k").
+  - `run_sim_loop.sh` (`sim-loop`): `tb_rate_loop.sv`, TX -> RX end to end
+    (udp_player -> tx_slice -> tx_rate -> a 37-cycle loop -> rx_rate ->
+    udp_streamer, real FIR stages): timed impulse bursts over several chain
+    releases, with or without the daemon's `stream_setup_tx` register
+    sequence between bursts (`TOGGLES`: 0 none, 4 today's, 1 / 2 the one
+    before the dac_src fix). `check_loop.py`: one TX -> RX delay for every
+    burst, the take cadence, no late start counted.
   - `otw_ref.py` = reference sc8/sc12/fc32 converters (shared with the checkers;
     the daemon's `rfsoc/server/vrt.py` is the other reference).
 - `package_ip.tcl` (`make package`) → `../../repo/uhd_ip/<core>_1.0`
@@ -161,6 +169,29 @@ converter cycles, ~2 us at 1.92 MS/s) later, so the status packet can reach
 the host that much before the last beat is played. Its TSF is exact. The
 gap testbenches allow exactly that (`check_player.py --gap`).
 
+The take cadence (`tx_rate`). All of the above assumes `tx_rate` takes the
+player's beat at a fixed cycle relative to `adc_tick`. Taking it on the
+stages' demand did not: a FIR stage below one sample per clock pulls its
+input irregularly (measured, 2021.1: gaps 4..11 cycles at 2^k = 8, 4..19
+at 16, 23..38 at 32 for SPC 8 at depth 5), so each burst's first beat met
+the strobe of its label a beat early or late. A timed burst then played one
+beat (2^k cycles) off, per burst (`tb_rate_loop`, 2ch SPC 4 depth 3: 169.9
+or 173.9 samples, and an on-time burst counted late), as on an RFSoC 4x2 at
+1ch 3.84 MS/s and 2ch 15.625 MS/s. A run of `tx_rate`'s input dry (the
+daemon's `stream_setup_tx` once wrote CTRL without dac_src: the player's
+tvalid dropped for a dozen register writes) added a sub-beat shift per
+session; the daemon keeps dac_src in every write now
+(`rfsoc/server/tests/test_eth100g_ctrl.py`). `tx_rate` now takes s_axis
+on a strobe one cycle in 2^k counted from the chain's release (`rx_rate`'s
+output, the tick, runs at a fixed phase from the same release: one per 2^k
+cycles at every geometry and depth, `ASSERT_RX_PERIODIC`), into an 8-beat
+FIFO the stages drain; a demand on an empty FIFO takes a zero beat (the
+start-up fill: up to 4 beats, then the FIFO holds the jitter's slack, at
+most 2 beats measured). Take j of a release is at a fixed cycle and plays at
+a fixed cycle: one TX -> RX delay per geometry and depth, whether or not the player offered a beat at every strobe
+(`make sim-loop`, every toggle). The chain's latency grows by the FIFO's
+occupancy (1-2 beats).
+
 ### Gate 0: FIR Compiler stages
 
 Gate 0 (`rate/spike/fir_spike.tcl`, `fir_spike.sh <release> <out> [dir:p:paths ...]`): out-of-context synthesis, xczu49dr-ffvf1760-2-e, 3.2 ns (312.5 MHz), FIR
@@ -227,7 +258,9 @@ generates in each). The chain sims with each release's own FIR Compiler
 models (`RATE_TAG=v<rel> VIVADO_ROOT=... GEOMS="1:4:5:1 2:8:6:1"
 sim/run_sim_rate.sh`, RX and TX, every depth): bit-exact against
 `check_rate.py` in all three, no stall, no DAC underrun — the cores pad and
-delay alike (2021.1 runs all eight geometries: `make sim-rate`).
+delay alike (2021.1 runs all eight geometries: `make sim-rate`). The take
+strobe's cadence (`ASSERT_TX_PERIODIC`) holds with all three's models (TX at
+those two geometries for 2022.1 and 2024.1, every geometry for 2021.1).
 Whole-design timing per release: the template builds.
 
 ### Measured on hardware

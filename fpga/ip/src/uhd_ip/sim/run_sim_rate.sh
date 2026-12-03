@@ -22,8 +22,9 @@ for d in ${DIR:-rx tx}; do
     RATE_NIN=${RATE_NIN:-} vivado -mode batch -nojournal -nolog -source rate_fir_ip.tcl \
       -tclargs "$d" "$n" "$s" "$k" "$g" "$HERE/$w" > "$HERE/$w.log" 2>&1 || { echo "FAIL: vivado ($w.log)"; fail=1; continue; }
     simdir=$(dirname "$(find "$HERE/$w" -name simulate.log | head -1)")
-    grep -E "^(DEPTH|ASSERT_|INFO=)|Fatal|ERROR" "$simdir/simulate.log" || true
+    grep -E "^(DEPTH|TAKES|TICKS|ASSERT_|INFO=)|Fatal|ERROR" "$simdir/simulate.log" || true
     grep -q "ASSERT_RX_NO_STALL ok\|ASSERT_TX_CONTINUOUS ok" "$simdir/simulate.log" || { echo "FAIL: assertion"; fail=1; }
+    grep -q "ASSERT_RX_PERIODIC ok\|ASSERT_TX_PERIODIC ok" "$simdir/simulate.log" || { echo "FAIL: cadence"; fail=1; }
     for f in "$simdir"/${d}_d*.txt; do python3 check_rate.py "$d" "$f" || fail=1; done
   done
 done

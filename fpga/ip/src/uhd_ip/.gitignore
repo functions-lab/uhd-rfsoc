@@ -1,5 +1,6 @@
 # xsim work directories, OOC runs and packaging scratch
 sim/build*/
+sim/build*.check
 ooc/
 .pkg_tmp/
 .Xil/
