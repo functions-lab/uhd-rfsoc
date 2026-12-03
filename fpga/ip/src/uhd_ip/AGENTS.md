@@ -282,3 +282,26 @@ On a ZCU216 and an RFSoC 4x2 (PYNQ 2.7 sets), RX + TX over 100 GbE:
   as at 61.44 MS/s; the 4x2's two channels (two tiles) change relative
   phase on every retune at every rate, existing ones included, and hold it
   within one tuning (§3d).
+- TX -> RX timing with the take strobe (RFSoC 4x2, the PYNQ 2.7 set rebuilt
+  with it, over the air at 915 MHz): every chain rate of every template
+  (N = 1, 2; fs 4915.2, 5000, 4800; depth 1..6), each over 8 in-place
+  retunes (30 at 1ch 3.84, 2ch 3.84 and 2ch 15.625 MS/s), timed pulses
+  from every TX to every RX channel at every start phase in the beat, with
+  a new TX streamer every few bursts: one delay per path, spread <= 0.03
+  sample over the retunes of one load of the bitstream (2ch 15.625 MS/s:
+  192.32-192.87 samples by path, where the old bitstreams gave 188, 189,
+  192 or 193 per burst; 2ch 3.84: 206.19, where they gave 199 or 207). A
+  reload reruns MTS and can move it by up to half a sample. No async
+  event, no FPGA late or underflow count; untimed bursts found every time.
+  60 s of continuous CW per chain rate: no phase step, gap or underflow.
+  At every chain rate also: the §5 pattern bit-exact in sc16, sc12 and sc8
+  (and fc32 at 1ch), `bench_strict.sh rxtx` 10 s without a lost sample,
+  `otw_tx_ota.py` every TX format within its limits of sc16; every
+  RFDC-only rate of the same templates: one delay per session.
+- Not changed by it, seen in the same runs: a timed burst that starts
+  exactly at the previous burst's end is counted late (`time_error`) and
+  plays one beat later (8 samples, 4 on the 2ch fs 5000 template), at
+  depth 0 too; a gap of 64 samples or more is on time. At depth 0 a change
+  of F reruns MTS (`Target_Latency` -1), so the delay there can move by a
+  few samples per retune or reload (1ch 125 MS/s: 152.97-158.48);
+  `RFSOC_MTS_TARGET` (`rfsoc/rfsoc_lib/AGENTS.md`) fixes the latency.
