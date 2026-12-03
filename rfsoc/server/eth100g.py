@@ -529,8 +529,15 @@ class Eth100G:
         (only a reset clears it), so the host must use it as its baseline.
         """
         # flush with the player still enabled: a flush adds the buffered words
-        # to consumed, so the host's credit stays exact
-        self.p.write(PLY_CTRL, PLY_CTRL_ENABLE | PLY_CTRL_FLUSH)
+        # to consumed, so the host's credit stays exact. dac_src stays 1 in
+        # EVERY write: with it 0 the player's m_axis_dac is the tied-off
+        # s_axis_dma (tvalid low), the TX low-rate chain (tx_rate, depth > 0)
+        # runs dry and restarts at a phase of its own against the
+        # timekeeper's tick: timed TX then lands a sub-beat and up to a beat
+        # off, differently after every stream_setup_tx (fpga/ip/src/uhd_ip/
+        # AGENTS.md "Timed start at depth k"; sim tb_rate_loop TOGGLE 1 / 2)
+        ctrl = PLY_CTRL_ENABLE | PLY_CTRL_DAC_SRC
+        self.p.write(PLY_CTRL, ctrl | PLY_CTRL_FLUSH)
         mm, hm = mac_to_int(my_mac), mac_to_int(host_mac)
         self.p.write(PLY_MY_MAC_LO, mm & 0xFFFFFFFF)
         self.p.write(PLY_MY_MAC_HI, mm >> 32)
@@ -551,7 +558,6 @@ class Eth100G:
         # the untimed-start gate, at most half the credit (quasi-static: idle)
         self.p.write(PLY_USTART, min(USTART_WORDS, self.tx_buf_words() // 2))
         self.p.write(PLY_UTIMEOUT, UTIMEOUT_CYCLES)
-        ctrl = PLY_CTRL_ENABLE | PLY_CTRL_DAC_SRC
         self.p.write(PLY_CTRL, ctrl | PLY_CTRL_CLEAR_STATS)
         self.p.write(PLY_CTRL, ctrl)
         return self.consumed_words()
