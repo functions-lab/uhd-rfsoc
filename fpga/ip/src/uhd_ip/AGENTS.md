@@ -290,10 +290,14 @@ On a ZCU216 and an RFSoC 4x2 (PYNQ 2.7 sets), RX + TX over 100 GbE:
   a new TX streamer every few bursts: one delay per path, spread <= 0.03
   sample over the retunes of one load of the bitstream (2ch 15.625 MS/s:
   192.32-192.87 samples by path, where the old bitstreams gave 188, 189,
-  192 or 193 per burst; 2ch 3.84: 206.19, where they gave 199 or 207). A
-  reload reruns MTS and can move it by up to half a sample. No async
-  event, no FPGA late or underflow count; untimed bursts found every time.
-  60 s of continuous CW per chain rate: no phase step, gap or underflow.
+  192 or 193 per burst; 2ch 3.84: 206.19, where they gave 199 or 207).
+  A reload of the bitstream reruns MTS and moves it by the depth-0 MTS
+  latency change scaled by 2^-k (below): up to 4 samples at depth 1 (1ch
+  61.44 MS/s: 347.97 in one load, 351.98 in another), <= 0.05 at depth
+  4..6. No async event, no FPGA late or underflow count; untimed bursts
+  found every time. 60 s of continuous CW per chain rate: no phase step
+  or underflow (one RX gap in 36 runs, counted by neither the FPGA nor
+  the NIC: as the RX drops of earlier runs, cause still open).
   At every chain rate also: the §5 pattern bit-exact in sc16, sc12 and sc8
   (and fc32 at 1ch), `bench_strict.sh rxtx` 10 s without a lost sample,
   `otw_tx_ota.py` every TX format within its limits of sc16; every
