@@ -472,18 +472,22 @@ rx_streamer_impl::port_rx* rx_streamer_impl::_pick(wire& c, clk::time_point dead
                     c.reorder_polls[i] = c.ports[i]->polls.load(std::memory_order_acquire);
             }
             if (now >= c.reorder_deadline) {
-                bool polled = true, arrived = false;
+                bool polled = true;
+                size_t ne   = 0;
                 for (size_t i = 0; i < c.ports.size(); i++) {
                     port_rx* p = c.ports[i].get();
                     // polls first: a completed poll's slots are visible after it
                     const uint64_t n = p->polls.load(std::memory_order_acquire);
                     if (not p->empty())
-                        arrived = true;
+                        ne++;
                     else if (n < c.reorder_polls[i] + 2)
                         polled = false;
                 }
-                if (arrived)
-                    continue; // look again
+                // a port that was empty in the scan above has data now: look
+                // again. (Not "some port has data": best's own port always
+                // has, and the stream may have ended with the gap open.)
+                if (ne > nonempty)
+                    continue;
                 if (polled or now >= c.reorder_limit) {
                     c.reorder_armed = false;
                     return best;
