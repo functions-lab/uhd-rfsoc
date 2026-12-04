@@ -480,6 +480,13 @@ void tx_streamer_impl::_on_status(const uint8_t* pay, uint32_t len)
         _stats.events[_stats.ev_total++ % _stats.events.size()] =
             {clk::now(), code, tsf, c->consumed.load(), c->sent_words,
                 _bst_tsf.load(std::memory_order_relaxed), _bst_samps.load(std::memory_order_relaxed)};
+    if (code == uhd::async_metadata_t::EVENT_CODE_UNDERFLOW
+        or code == uhd::async_metadata_t::EVENT_CODE_UNDERFLOW_IN_PACKET
+        or code == uhd::async_metadata_t::EVENT_CODE_TIME_ERROR) {
+        uint64_t cur = _broken_tsf.load(std::memory_order_relaxed);
+        while (cur < tsf and not _broken_tsf.compare_exchange_weak(cur, tsf, std::memory_order_acq_rel)) {
+        }
+    }
     switch (code) {
         case uhd::async_metadata_t::EVENT_CODE_UNDERFLOW:
         case uhd::async_metadata_t::EVENT_CODE_UNDERFLOW_IN_PACKET:
@@ -653,6 +660,7 @@ void tx_streamer_impl::_resync_if_reloaded()
     _ack_since_eob = true;
     _realign_floor = 0;
     _late_ev_tsf.store(0, std::memory_order_relaxed); // a time base that is gone
+    _broken_tsf.store(0, std::memory_order_relaxed);
     _generation    = g;
 }
 
@@ -931,8 +939,29 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
     // tx_realign: the FPGA reported an underflow/late inside the timed burst
     // in progress. Close its burst (one granule of zeros) and restart it at
     // the time of the next sample not yet sent, so nothing plays off its time.
+    // An event from before the burst in progress began is of a burst already
+    // closed: the restart that closed it is decided, so it restarts nothing.
+    // (The late event of a restarted burst arrives some ms after its start;
+    // if another event closed that burst meanwhile, acting on it closed the
+    // next one too, without a floor -- its TSF precedes that burst's start --
+    // so every restart played late behind the previous one's tail and
+    // reported late one burst behind: measured at 2ch 245.76 MS/s under
+    // load, 10 underflows -> 428 restarts, each late event 1.6 or 5.6 ms
+    // before the start of the burst in progress.)
+    if (_realign and _broken.load(std::memory_order_acquire) and _in_burst and _rb_timed
+        and not _pending_sob and not md.start_of_burst) {
+        uint64_t bt = _broken_tsf.load(std::memory_order_acquire);
+        if (bt < _rb_tsf) {
+            // the TX lcore raises the TSF before _broken: an event that comes
+            // meanwhile either fails the exchange or sets _broken again
+            _broken.store(false, std::memory_order_release);
+            if (not _broken_tsf.compare_exchange_strong(bt, 0, std::memory_order_acq_rel))
+                _broken.store(true, std::memory_order_release);
+        }
+    }
     if (_realign and _broken.exchange(false, std::memory_order_acq_rel) and _in_burst and _rb_timed
         and not _pending_sob and not md.start_of_burst) {
+        _broken_tsf.store(0, std::memory_order_relaxed);
         const uint64_t next = _rb_tsf + _rb_built * tps_now; // = the residual's first sample
         // The burst being closed plays its queued tail as late as it started
         // (its late event's TSF minus its start) -- after an underflow too,
@@ -993,6 +1022,7 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
         _rb_timed      = false;
         _rb_built      = 0;
         _broken.store(false, std::memory_order_relaxed); // events of the previous burst
+        _broken_tsf.store(0, std::memory_order_relaxed);
         _late_ev_tsf.store(0, std::memory_order_relaxed);
         if (md.has_time_spec)
             _have_resume = false;
