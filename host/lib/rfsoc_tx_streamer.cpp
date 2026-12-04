@@ -651,6 +651,8 @@ void tx_streamer_impl::_resync_if_reloaded()
     _pending_sob   = false;
     _pending_timed = false;
     _ack_since_eob = true;
+    _realign_floor = 0;
+    _late_ev_tsf.store(0, std::memory_order_relaxed); // a time base that is gone
     _generation    = g;
 }
 
@@ -942,9 +944,13 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
         // as late (below), and the stream is back on its time grid. An
         // underflow's own delay is not reported; its restart is late once
         // and the next realign takes the late event's measure.
+        // (a lateness beyond 2 s is no queued tail -- the buffer holds well
+        // under that at every rate -- but a stale event or a time base that
+        // moved: no floor then)
         const uint64_t lev = _late_ev_tsf.exchange(0, std::memory_order_relaxed);
-        _realign_floor     = lev > _rb_tsf
-            ? next + (lev - _rb_tsf) + uint64_t(_realign_margin_s * _st->tick_rate.load())
+        const double tr    = _st->tick_rate.load();
+        _realign_floor     = lev > _rb_tsf and double(lev - _rb_tsf) < 2.0 * tr
+            ? next + (lev - _rb_tsf) + uint64_t(_realign_margin_s * tr)
             : 0;
         _send_eob_granule(buffs, deadline);
         _pending_sob   = true;
@@ -987,6 +993,7 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
         _rb_timed      = false;
         _rb_built      = 0;
         _broken.store(false, std::memory_order_relaxed); // events of the previous burst
+        _late_ev_tsf.store(0, std::memory_order_relaxed);
         if (md.has_time_spec)
             _have_resume = false;
         if (_stats.on) {
