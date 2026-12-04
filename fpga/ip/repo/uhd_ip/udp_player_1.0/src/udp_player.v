@@ -52,6 +52,29 @@
 //            FC update (code 0) whenever consumed has advanced >= FC_INTERVAL
 //            since the last status packet, and once after the last word of an
 //            EOB packet is consumed.
+//            TTL events (TTL revision 2): udp_streamer's event
+//            records (s_axis_ttl + the ttl_cfg sideband, both on tx_clk) are
+//            sent as 288-byte TTL status packets: the same sender, source
+//            port, destination, IP id counter and words 0..5 (w1 0x5A177710,
+//            w4 0x77170000, w5 consumed -- a TTL packet does NOT count as an
+//            FC update), then a TTL header and 6 records (ttl_status_tx.v).
+//            Priority at a packet boundary: ARP, adc events, sequence error,
+//            FC update, TTL. An FC update due while the sender is idle waits,
+//            on the arbiter output, for at most the sample frame being sent
+//            (the sender's 3 header cycles give that boundary to s0) plus
+//            itself; a TTL packet granted just before it adds up to one more
+//            sample frame plus the TTL packet (the arbiter boundary after
+//            the TTL packet can again go to s0): <= 2 sample frames + one
+//            TTL packet + the FC packet. tb_ttl (LINE, sc16 8 KB frames on a
+//            saturated line, 662 ns each): due -> tlast at most 661 ns
+//            without TTL, 1363 / 1229 ns with a storm at TTL_GAP 1024 /
+//            640 (bench regression, FC_DELAY: 661.2 / 1362.7 / 1229.2 ns). Sending needs CTRL[0] (enable) like every status packet;
+//            whether a TX stream exists does not matter.
+//            The destination (HOST_MAC, HOST_IP, ASYNC_PORT) crosses as ONE
+//            unit, committed by the write to ASYNC_PORT (the only commit),
+//            and is applied between two packets: a packet never has half an
+//            old and half a new destination. Writing HOST_MAC / HOST_IP alone
+//            changes nothing until the commit.
 //
 // Register map (byte offsets):
 //   0x00 ID           RO  0x5A503031 'ZP01'
@@ -59,9 +82,26 @@
 //                         [2] clear stats (self-clearing)
 //                         [3] flush TX buffer (strobe; consumed stays monotonic,
 //                             see below)
+//                         [4] R: a destination commit (the ASYNC_PORT write
+//                             below, or the one after an s_axi reset) is not
+//                             yet in effect: busy until the status sender has
+//                             applied it, so a packet granted after a read of
+//                             0 has the new destination. Writes of [4] are
+//                             ignored (an earlier TTL revision 2 core: [4]
+//                             was a commit strobe; the daemon never used it,
+//                             and writing it cleared [1:0])
 //   0x08/0x0C MY_MAC lo[31:0]/hi[15:0]   0x10 MY_IP   0x14 TX_PORT (49900)
 //   0x18/0x1C HOST_MAC lo/hi              0x20 HOST_IP
-//   0x24 ASYNC_PORT (49826)   0x28 SRC_PORT (49801)
+//   0x24 ASYNC_PORT (49826): the write commits the destination (HOST_MAC,
+//                         HOST_IP and the port as one unit; write MAC and IP
+//                         first: the order software always used). CTRL R[4]
+//                         says when it is in effect.
+//   0x28 SRC_PORT (49801)
+//   (the status packets use the last committed destination. An s_axi reset
+//   sets HOST_MAC / HOST_IP / ASYNC_PORT to their reset values --
+//   ff:ff:ff:ff:ff:ff, 192.168.5.1, 49826 -- and commits them, so what reads
+//   back is what the packets use once CTRL R[4] is 0. A tx_clk reset keeps
+//   the destination.)
 //   0x2C FC_INTERVAL words (TX_BUF_WORDS/8)
 //   0x30 TX_BUF_WORDS RO  host credit in 64-byte words (buffer depth minus
 //                         TX_BUF_RESERVE)
@@ -86,7 +126,21 @@
 //             0x58 underflows 0x5C late 0x60 bursts_acked 0x64 consumed_words
 //             0x68 status [0] playing [1] buffer_empty
 //             0x6C udp_malformed (sample packets for us with a bad length /
-//                  header, or truncated)   0x70 status_pkts sent
+//                  header, or truncated)   0x70 status_pkts sent (TTL
+//                  status packets not included)
+//   TTL (ttl_status_tx.v; free-running: only the tx_clk reset clears them, NOT
+//   clear stats):
+//   0x88 TTL_PKTS     RO  TTL status packets sent
+//   0x8C TTL_DISCARDED RO TTL records discarded because TTL_SEND (in
+//                         udp_streamer) was 0: taken from the event FIFO, or
+//                         staged here, while not subscribed
+//   0x90 TTL_EPOCH    RO  tx_clk resets ended since the FPGA was configured
+//                         (no reset restarts it): TTL_PKTS and TTL_DISCARDED
+//                         restart at 0 at each, so two readings compare only
+//                         with the same TTL_EPOCH (it is read 0 on an earlier
+//                         core without the epoch and with TTL_EN = 0)
+//   With TTL_EN = 0 (a build without TTL inputs: RFSoC 4x2) the TTL sender is
+//   not built: s_axis_ttl_tready is 0 and 0x88..0x90 read 0.
 //
 // Flow-control credit (consumed_words, 0x64 and status word 5) is a free-
 // running count that only a reset clears. It advances by one for every word
@@ -151,8 +205,10 @@
 // pops them), so the FPGA holds TX_BUF_WORDS + CHAIN_STAGES x CHAIN_DEPTH +
 // XFER_DEPTH words of samples in all. It is written in tx_clk (~1.7x the
 // drain rate at a 512-bit beat), so it fills ahead of the DAC, and split into
-// small stages so each one's enables reach only its own ~72 block RAMs (one
-// 32768-deep FIFO missed 322 MHz).
+// small stages so each one's enables reach only its own ~65 block RAMs (one
+// 32768-deep FIFO missed 322 MHz); each stage is 4 FIFO slices side by
+// side (each slice's pointers and reset reach 16-17 RAMs) and two flops
+// separate consecutive stages.
 
 `timescale 1ns / 1ps
 `default_nettype none
@@ -167,11 +223,12 @@ module udp_player #(
     parameter integer CHAIN_DEPTH     = 4096,   // words per stage (power of 2, >= 64)
     parameter integer URAM_RD_LATENCY = 4,      // raised to 5 when TX_BUF_WORDS > 16384
     parameter integer TICK_STEP       = 1,      // ticks per slot (= udp_streamer's; 1 on every v49 build)
-    parameter integer M_WIDTH         = 128     // m_axis_dac / s_axis_dma width: 128, 256, 512 or 1024 (sc8 only)
+    parameter integer M_WIDTH         = 128,    // m_axis_dac / s_axis_dma width: 128, 256, 512 or 1024 (sc8 only)
+    parameter integer TTL_EN          = 1       // 1: the TTL status sender (ttl_status_tx); 0: not built
 ) (
     // ---- CMAC side (tx_clk = gt_txusrclk2; the CMAC RX AXIS is on it too)
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 tx_clk CLK" *)
-    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axis_rx:m_axis_ctl, ASSOCIATED_RESET tx_aresetn, FREQ_HZ 322265625" *)
+    (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axis_rx:m_axis_ctl:s_axis_ttl, ASSOCIATED_RESET tx_aresetn, FREQ_HZ 322265625" *)
     input  wire         tx_clk,
     input  wire         tx_aresetn,
     input  wire [511:0] s_axis_rx_tdata,
@@ -185,6 +242,12 @@ module udp_player #(
     output wire         m_axis_ctl_tlast,
     output wire         m_axis_ctl_tuser,
     input  wire         m_axis_ctl_tready,
+    // TTL event records from udp_streamer (m_axis_ttl, ttl_cfg; tx_clk).
+    // Left unconnected (a build without TTL inputs): tvalid 0, send 0.
+    input  wire [255:0] s_axis_ttl_tdata,
+    input  wire         s_axis_ttl_tvalid,
+    output wire         s_axis_ttl_tready,
+    input  wire [72:0]  ttl_cfg,
 
     // ---- converter side
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 adc_clk CLK" *)
@@ -268,6 +331,11 @@ module udp_player #(
     reg  [23:0] r_ustart;
     reg  [31:0] r_uto;
     reg         clr_toggle_a, flush_toggle_a;
+    // the destination commit (HOST_MAC, HOST_IP, ASYNC_PORT -> tx_clk)
+    reg         dst_pend, dst_send_a;
+    reg  [96:0] dst_data_a;
+    wire        dst_rcv_a;
+    wire [31:0] st_tpk_a, st_tdisc_a, st_tep_a;
 
     wire [31:0] st_rxf_a, st_fcs_a, st_arp_a, st_acc_a, st_ovf_a, st_seq_a;
     wire [31:0] st_und_a, st_late_a, st_ack_a, st_cons_a, st_mal_a, st_spk_a;
@@ -290,7 +358,18 @@ module udp_player #(
             r_fcint <= TX_BUF_WORDS / 8; r_sid <= 32'h5A170000; r_fmt <= 2'd0;
             r_ustart <= 24'd0; r_uto <= 32'd0;
             clr_toggle_a <= 1'b0; flush_toggle_a <= 1'b0;
+            // the reset values above are committed (the read-back stays true)
+            dst_pend <= 1'b1; dst_send_a <= 1'b0; dst_data_a <= 97'd0;
         end else begin
+            // the destination commit: the latest MAC / IP / port go across
+            // as one unit ([96] = committed); a commit during a crossing is
+            // sent after it
+            if (dst_pend && !dst_send_a && !dst_rcv_a) begin
+                dst_data_a <= {1'b1, r_hmac_hi[15:0], r_hmac_lo, r_hip, r_aport[15:0]};
+                dst_send_a <= 1'b1;
+                dst_pend   <= 1'b0;
+            end
+            if (dst_send_a && dst_rcv_a) dst_send_a <= 1'b0;
             // Accept address and data independently, act once both are held.
             if (s_axi_awvalid && !aw_seen) begin
                 aw_seen <= 1'b1; wr_addr <= s_axi_awaddr[7:0]; s_axi_awready <= 1'b1;
@@ -314,7 +393,7 @@ module udp_player #(
                     6'h06: r_hmac_lo  <= wr_data;
                     6'h07: r_hmac_hi  <= wr_data & 32'hFFFF;
                     6'h08: r_hip      <= wr_data;
-                    6'h09: r_aport    <= wr_data & 32'hFFFF;
+                    6'h09: begin r_aport <= wr_data & 32'hFFFF; dst_pend <= 1'b1; end
                     6'h0A: r_sport    <= wr_data & 32'hFFFF;
                     6'h0B: r_fcint    <= (wr_data == 32'd0) ? 32'd1 : wr_data;
                     6'h0D: r_sid      <= wr_data;
@@ -340,7 +419,7 @@ module udp_player #(
             s_axi_rvalid  <= 1'b1;
             case (rd_addr[7:2])
                 6'h00: s_axi_rdata <= ID;
-                6'h01: s_axi_rdata <= r_ctrl;
+                6'h01: s_axi_rdata <= {27'd0, dst_pend | dst_send_a | dst_rcv_a, 2'd0, r_ctrl[1:0]};
                 6'h02: s_axi_rdata <= r_mymac_lo;
                 6'h03: s_axi_rdata <= r_mymac_hi;
                 6'h04: s_axi_rdata <= r_myip;
@@ -371,6 +450,9 @@ module udp_player #(
                 6'h1F: s_axi_rdata <= r_uto;
                 6'h20: s_axi_rdata <= st_ugh_a;
                 6'h21: s_axi_rdata <= st_uto_a;
+                6'h22: s_axi_rdata <= st_tpk_a;
+                6'h23: s_axi_rdata <= st_tdisc_a;
+                6'h24: s_axi_rdata <= st_tep_a;
                 default: s_axi_rdata <= 32'd0;
             endcase
         end else if (s_axi_rvalid && s_axi_rready) begin
@@ -382,21 +464,37 @@ module udp_player #(
     // Clock-domain crossings of configuration and strobes
     // =========================================================================
     // Quasi-static configuration -> tx domain
-    wire [47:0] mymac_t, hmac_t;
-    wire [31:0] myip_t, hip_t, sid_t, fcint_t;
-    wire [15:0] txport_t, aport_t, sport_t;
+    wire [47:0] mymac_t;
+    wire [31:0] myip_t, sid_t, fcint_t;
+    wire [15:0] txport_t, sport_t;
     wire        en_t;
     wire [1:0]  fmt_t;
     wire [23:0] ustart_t;
     wire [31:0] uto_t;
-    xpm_cdc_array_single #(.DEST_SYNC_FF(3), .SRC_INPUT_REG(1), .WIDTH(331))
+    xpm_cdc_array_single #(.DEST_SYNC_FF(3), .SRC_INPUT_REG(1), .WIDTH(235))
     u_cfg_tx (.src_clk(s_axi_aclk),
-              .src_in({r_mymac_hi[15:0], r_mymac_lo, r_hmac_hi[15:0], r_hmac_lo,
-                       r_myip, r_hip, r_sid, r_fcint, r_txport[15:0], r_aport[15:0],
+              .src_in({r_mymac_hi[15:0], r_mymac_lo,
+                       r_myip, r_sid, r_fcint, r_txport[15:0],
                        r_sport[15:0], r_ctrl[0], r_fmt, r_ustart, r_uto}),
               .dest_clk(tx_clk),
-              .dest_out({mymac_t, hmac_t, myip_t, hip_t, sid_t, fcint_t, txport_t,
-                         aport_t, sport_t, en_t, fmt_t, ustart_t, uto_t}));
+              .dest_out({mymac_t, myip_t, sid_t, fcint_t, txport_t,
+                         sport_t, en_t, fmt_t, ustart_t, uto_t}));
+
+    // The status destination: committed as one unit (the ASYNC_PORT write,
+    // or the s_axi reset's commit of the reset values), applied by the status
+    // FSM in C_IDLE (between two packets). The tx_clk side acknowledges only
+    // once it has applied it, so the s_axi side's busy (CTRL R[4]) lasts
+    // until then. The applied registers are not reset: a CMAC-side (tx_clk)
+    // reset keeps the destination.
+    wire [96:0] dst_t;
+    wire        dst_req_t;
+    reg         dst_ack_t = 1'b0;
+    xpm_cdc_handshake #(.DEST_EXT_HSK(1), .DEST_SYNC_FF(3), .SRC_SYNC_FF(3), .WIDTH(97))
+    u_dst (.src_clk(s_axi_aclk), .src_in(dst_data_a), .src_send(dst_send_a), .src_rcv(dst_rcv_a),
+           .dest_clk(tx_clk), .dest_req(dst_req_t), .dest_ack(dst_ack_t), .dest_out(dst_t));
+    reg  [47:0] hmac_t  = 48'hFFFFFFFFFFFF;
+    reg  [31:0] hip_t   = 32'hC0A80501;
+    reg  [15:0] aport_t = 16'd49826;
 
     // -> adc domain: {dac_src, enable}
     wire        src_d, en_d;
@@ -454,12 +552,62 @@ module udp_player #(
     reg         fl_tog_t_q, clr_tog_t_q, adc_rstn_t_q;
     wire        buf_wr_busy, meta_wr_busy, x_wr_busy;
     wire        chain_busy;      // the deep play-out chain's FIFOs still in reset
+    wire        chain_busy_d;    // chain_busy's next value (its flop's D)
     wire        fifo_rst_t = fl_cnt_t[5];
-    wire        flush_busy = (fl_cnt_t != 6'd0) || buf_wr_busy || meta_wr_busy || x_wr_busy || chain_busy;
+    // The crossing FIFO's reset-busy, registered once: its flop inside the
+    // XPM also gates that FIFO's block-RAM write enables, and loads out here
+    // (the wide flush_busy OR, the chain's last stage) pulled it away from
+    // the RAMs (16ch: 2.19 ns of route from it, +0.002 ns). One cycle late is
+    // safe: it rises inside the 32-cycle fl_cnt_t reset window (flush_busy
+    // is already high), and falling late only holds the tx side a cycle more.
+    reg         x_wr_busy_q;
+    always @(posedge tx_clk) x_wr_busy_q <= x_wr_busy;
+    // flush_busy from flops only (cross-core OOC, 512-bit: u_meta's own
+    // reset-busy through the OR into its write enable missed 322 MHz by
+    // 0.083 ns; 128-bit: fl_cnt_t != 0 through the OR into the status
+    // sender's grant, -0.004 ns). fb_q = "fl_cnt_t != 0" one cycle ahead,
+    // computed from the counter's next state (exact), OR'd with the
+    // buffer FIFOs' reset-busy flags registered once -- safe for the same
+    // reason as x_wr_busy_q: both FIFOs reset only through tx_aresetn /
+    // fifo_rst_t, so their busy rises while fl_cnt_t is still non-zero, and
+    // falling a cycle late only holds the tx side a cycle more.
+    // flush_busy is one flop per consumer group: fbw_q for the receive
+    // side (u_buf / u_meta writes), fbm_q for u_meta's read, the gate, the
+    // mover and the converter, fbs_q for the sender. Each is registered
+    // from fb_q's and cb_q's D-sides, so each equals fb_q || chain_busy in
+    // every cycle (the bench checks it); fb_q and cb_q stay as the
+    // reference. (OOC 128-bit: cb_q through the fb_q || cb_q OR to u_buf's
+    // URAM write enable, -0.154 ns; one flop shared by all groups is a
+    // long route to some of them.)
+    // dont_touch on the flush flops, mv_act and the gate's ug_*_q: the
+    // flops u_meta's read enable is made of. The block-design builds removed them
+    // and rebuilt u_meta's output-register enable (REGCEB) from their D-side
+    // logic a cycle earlier -- an earlier 1ch build: fb_q_reg, ug_on_q_reg,
+    // ug_fill_q_reg, ug_tout_q_reg absent from the routed netlist, the
+    // REGCEB cone starting at eob_pend / ug_cnt / the config crossing;
+    // another 1ch build: a chain stage's reset-busy through cb_q's OR into REGCEB
+    // (-0.134 ns at 322 MHz, the worst path). The out-of-context run keeps
+    // them, so it could not show this. Kept, the enable is a few LUTs from
+    // flops.
+    reg         fb_q;            // reference (bench); unused in hardware
+    (* dont_touch = "true" *) reg fbw_q;
+    (* dont_touch = "true" *) reg fbm_q;
+    (* dont_touch = "true" *) reg fbs_q;
+    wire        flush_busy_w = fbw_q;
+    wire        flush_busy   = fbm_q;
+    wire        flush_busy_s = fbs_q;
     wire        clr_t      = (clr_tog_t != clr_tog_t_q);
     // An adc-side reset while running loses the words already in the crossing
     // FIFO, so it flushes the tx side too (same credit accounting as a flush).
     wire        fl_edge    = (fl_tog_t != fl_tog_t_q) || (adc_rstn_t_q && !adc_rstn_t);
+    wire        fb_d = !tx_aresetn || !adc_rstn_t || fl_edge || (fl_cnt_t > 6'd1)
+                       || buf_wr_busy || meta_wr_busy || x_wr_busy;
+    always @(posedge tx_clk) begin
+        fb_q  <= fb_d;
+        fbw_q <= fb_d || chain_busy_d;
+        fbm_q <= fb_d || chain_busy_d;
+        fbs_q <= fb_d || chain_busy_d;
+    end
     always @(posedge tx_clk) begin
         fl_tog_t_q   <= fl_tog_t;
         clr_tog_t_q  <= clr_tog_t;
@@ -565,7 +713,7 @@ module udp_player #(
     reg  [15:0] meta_cnt;
     wire        buf_rd, meta_rd;
 
-    wire        is_data  = f_udp && f_mac && en_t && !flush_busy;
+    wire        is_data  = f_udp && f_mac && en_t && !flush_busy_w;
     wire        f_ok     = f_len && (fmt_t != 2'd2 || f_m3);   // length valid for FMT
     wire        room     = ({8'd0, occ_t} + {24'd0, f_nw} <= CREDIT) &&
                            (meta_cnt < META_DEPTH - 8);
@@ -575,11 +723,11 @@ module udp_player #(
     wire        seqk_eff = r2_sof ? (is_data && f_ok) : seqk;
     wire [3:0]  pcnt_eff = r2_sof ? f_pcnt : pcnt_r;
 
-    wire        wr_now   = r2_v && !r2_sof && (kind == K_DATA) && (wc_r != nw_r) && !flush_busy;
+    wire        wr_now   = r2_v && !r2_sof && (kind == K_DATA) && (wc_r != nw_r) && !flush_busy_w;
     wire [7:0]  wc_next  = wc_r + {7'd0, wr_now};
     wire        short_now = short_r || (wr_now && (wc_r + 8'd1 == nw_r) && !r2_k57);
     wire        fin      = r2_v && r2_last;
-    wire        fin_data = fin && !r2_sof && (kind == K_DATA) && !flush_busy;
+    wire        fin_data = fin && !r2_sof && (kind == K_DATA) && !flush_busy_w;
     wire        fin_bad  = r2_user || (wc_next != nw_r) || short_now;
     wire        meta_push = fin_data && (wc_next != 8'd0);
     // Words the host counted as sent that will never be popped (see header).
@@ -661,7 +809,7 @@ module udp_player #(
                     end
                 end
             end
-            if (flush_busy) begin
+            if (flush_busy_w) begin
                 kind <= K_NONE; seqk <= 1'b0; have_exp <= 1'b0;
             end
             if (clr_t) begin
@@ -719,7 +867,8 @@ module udp_player #(
     // =========================================================================
     // TX domain: mover (URAM -> crossing FIFO), consumed-word count
     // =========================================================================
-    reg          mv_act, mv_drop, mv_sob, mv_eob, mv_timed, mv_first;
+    (* dont_touch = "true" *) reg mv_act;   // see fb_q
+    reg          mv_drop, mv_sob, mv_eob, mv_timed, mv_first;
     reg  [63:0]  mv_tsf;
     reg  [7:0]   mv_cnt;
     reg  [31:0]  consumed_t;
@@ -731,29 +880,52 @@ module udp_player #(
     // dropped); hold it until the URAM holds USTART words, an EOB packet is in
     // the FIFO (its words are all in the URAM: metadata is written after the
     // packet's last word), or UTIMEOUT cycles have passed.
+    //
+    // Timing: meta_rd is the read enable of u_meta's block RAM, so the gate's
+    // compares are registered: ug_on_q / ug_fill_q / ug_tout_q hold, in each
+    // cycle, exactly what the combinational form (ustart_t != 0, occ_t >=
+    // ustart_t || eob_pend != 0, ug_cnt >= uto_t) gave -- computed one cycle
+    // ahead from the next values of occ_t, eob_pend and ug_cnt -- except
+    // that a USTART change takes effect one tx_clk cycle later and a
+    // UTIMEOUT change two (UTIMEOUT - 1 is registered too). That is safe:
+    // for those cycles the gate applies the previous setting, exactly as if
+    // the write had crossed from s_axi a cycle or two later (that crossing
+    // already takes a variable number of cycles); tb_udp_player checks the
+    // registered gate against the combinational form in every other cycle.
     reg  [15:0]  eob_pend;               // non-dropped EOB packets in the metadata FIFO
     reg  [31:0]  ug_cnt;                 // cycles the head has been held
     reg  [31:0]  c_ugh, c_uto;           // gated starts / released by the timeout
-    wire         ug_on    = (ustart_t != 24'd0);
+    (* dont_touch = "true" *) reg ug_on_q, ug_fill_q, ug_tout_q;   // see fb_q
+    reg          uto_nz_q;
+    reg  [31:0]  uto_m1_q;               // UTIMEOUT - 1
     wire         ug_head  = !meta_empty && meta_dout[MW-2] && !meta_dout[MW-4] && !meta_dout[MW-1];
-    wire         ug_fill  = (occ_t >= ustart_t) || (eob_pend != 16'd0);
-    wire         ug_tout  = (uto_t != 32'd0) && (ug_cnt >= uto_t);
-    wire         ug_pass  = !ug_on || !ug_head || ug_fill || ug_tout;
+    wire         ug_pass  = !ug_on_q || !ug_head || ug_fill_q || ug_tout_q;
     assign meta_rd = !mv_act && !meta_empty && !flush_busy && ug_pass;
+    wire         ug_rst   = !tx_aresetn || flush_busy;
+    wire [23:0]  occ_nx   = ug_rst ? 24'd0 : occ_t + {23'd0, wr_now} - {23'd0, buf_rd};
+    wire [15:0]  eob_nx   = ug_rst ? 16'd0 :
+                            eob_pend + {15'd0, mw_en && mw_din[MW-3] && !mw_din[MW-1]}
+                                     - {15'd0, meta_rd && meta_dout[MW-3] && !meta_dout[MW-1]};
+    wire         ug_inc   = !ug_rst && !mv_act && ug_on_q && ug_head && !meta_rd;
 
     always @(posedge tx_clk) begin
-        if (!tx_aresetn || flush_busy) begin
+        ug_on_q   <= (ustart_t != 24'd0);
+        ug_fill_q <= (occ_nx >= ustart_t) || (eob_nx != 16'd0);
+        uto_nz_q  <= (uto_t != 32'd0);
+        uto_m1_q  <= uto_t - 32'd1;
+        // ug_cnt next = ug_cnt + 1 (held) or 0; 0 >= UTIMEOUT only for 0 (off)
+        ug_tout_q <= uto_nz_q && ug_inc && (ug_cnt >= uto_m1_q);
+        if (ug_rst) begin
             eob_pend <= 16'd0; ug_cnt <= 32'd0;
         end else begin
-            eob_pend <= eob_pend + {15'd0, mw_en && mw_din[MW-3] && !mw_din[MW-1]}
-                                 - {15'd0, meta_rd && meta_dout[MW-3] && !meta_dout[MW-1]};
-            ug_cnt   <= (!mv_act && ug_on && ug_head && !meta_rd) ? ug_cnt + 32'd1 : 32'd0;
+            eob_pend <= eob_nx;
+            ug_cnt   <= ug_inc ? ug_cnt + 32'd1 : 32'd0;
         end
         if (!tx_aresetn || clr_t) begin
             c_ugh <= 32'd0; c_uto <= 32'd0;
-        end else if (meta_rd && ug_on && ug_head) begin
+        end else if (meta_rd && ug_on_q && ug_head) begin
             c_ugh <= c_ugh + 32'd1;
-            if (!ug_fill) c_uto <= c_uto + 32'd1;
+            if (!ug_fill_q) c_uto <= c_uto + 32'd1;
         end
     end
     wire   mv_issue = mv_act && !buf_empty && (mv_drop || !x_pfull) && !flush_busy;
@@ -918,31 +1090,65 @@ module udp_player #(
         assign x_pfull     = xx_pfull;
         assign chain_empty = 1'b1;
         assign chain_busy  = 1'b0;
+        assign chain_busy_d = 1'b0;
     end else begin : g_chain
-        // Registered between stages (and on the chain's input and output): a
-        // stage's block-RAM output reaches the next stage's (or the crossing
-        // FIFO's) input through one flop, not a long route between RAMs. A
-        // stage reads only while the next one was below prog_full a cycle ago
-        // (16 words of slack), so the words in flight always fit.
-        wire [CHAIN_STAGES-1:0] st_empty, st_full, st_pfull, st_wbusy, st_rbusy, st_rd;
+        // Registered between stages (and on the chain's input and output):
+        // a stage's block-RAM output reaches the next stage's (or the
+        // crossing FIFO's) input through TWO flops (an earlier chain had one), so the
+        // route between two stages' RAM groups is split in two (1ch build
+        // with one flop: a stage's RAM output to the one flop, 0 logic levels,
+        // 2.3-2.4 ns of route and -0.58 ns of clock skew: -0.081 ns at
+        // 322 MHz). A stage reads only while the next one was below
+        // prog_full a cycle ago (16 words of slack; at most ~6 words are in
+        // flight between a read and the next stage's prog_full), so the
+        // words in flight always fit.
+        //
+        // Each stage is NSL FIFOs side by side, each 144 bits wide (16
+        // block RAMs of 4K x 9; the last one the rest, 149 bits = 17), with
+        // the same write / read enables and reset, so they move in lockstep
+        // (the flags of slice 0 stand for all). One 581-bit FIFO drove each
+        // of its ~65 RAMs' addresses from one pointer flop (a 1ch build:
+        // 0 logic levels, 2.8-2.9 ns of route, -0.081 ns) and gated their
+        // enables from one reset flop; a slice's pointers and reset reach
+        // 16-17 RAMs. keep_hierarchy: synthesis must not merge the slices'
+        // identical pointer / flag registers back into one. The same
+        // number of block RAMs (65 per stage).
+        // Latency: one tx_clk cycle more per hop (CHAIN_STAGES + 1 hops):
+        // the play-out data reaches the crossing FIFO earlier or later in
+        // tx_clk only; a timed burst still starts on the beat containing
+        // its TSF (the DAC side compares the time), an untimed one starts
+        // when its first word is through, as before, a few ns later.
+        localparam integer NSL = 4;
+        localparam integer SLW = 144;
+        wire [CHAIN_STAGES-1:0] st_empty, st_pfull, st_wbusy, st_rbusy, st_rd;
         wire [XW-1:0]           st_dout [0:CHAIN_STAGES-1];
         reg  [CHAIN_STAGES:0]   q_v;                    // q[k]: into stage k (k = STAGES: crossing FIFO)
         reg  [XW-1:0]           q_d [0:CHAIN_STAGES];
+        reg  [CHAIN_STAGES:1]   p_v;                    // p[k]: the first flop after stage k-1
+        reg  [XW-1:0]           p_d [1:CHAIN_STAGES];
         wire                    c_rst = !tx_aresetn || fifo_rst_t;
-        // one registered reset copy per stage: the flush reset otherwise fans
+        // one registered reset copy per slice: the flush reset otherwise fans
         // out from fl_cnt_t to every block RAM of the chain in one cycle
         // (missed 322 MHz); a cycle later is harmless, flush_busy waits for
         // the stages' reset-busy flags anyway
-        (* max_fanout = 64 *) reg [CHAIN_STAGES-1:0] c_rst_q;
-        always @(posedge tx_clk) c_rst_q <= {CHAIN_STAGES{c_rst}};
+        (* max_fanout = 64 *) reg [CHAIN_STAGES*NSL-1:0] c_rst_q;
+        always @(posedge tx_clk) c_rst_q <= {(CHAIN_STAGES*NSL){c_rst}};
         integer                 qi;
         always @(posedge tx_clk) begin
             q_d[0] <= x_din;
-            for (qi = 1; qi <= CHAIN_STAGES; qi = qi + 1) q_d[qi] <= st_dout[qi-1];
-            if (c_rst) q_v <= {(CHAIN_STAGES+1){1'b0}};
-            else       q_v <= {st_rd, x_wr};
+            for (qi = 1; qi <= CHAIN_STAGES; qi = qi + 1) begin
+                p_d[qi] <= st_dout[qi-1];
+                q_d[qi] <= p_d[qi];
+            end
+            if (c_rst) begin
+                q_v <= {(CHAIN_STAGES+1){1'b0}};
+                p_v <= {CHAIN_STAGES{1'b0}};
+            end else begin
+                p_v <= st_rd;
+                q_v <= {p_v, x_wr};
+            end
         end
-        genvar k;
+        genvar k, j;
         for (k = 0; k < CHAIN_STAGES; k = k + 1) begin : g_st
             // "the next FIFO has room", registered: the next stage's
             // prog_full / reset-busy reached this stage's block-RAM read
@@ -950,44 +1156,90 @@ module udp_player #(
             // 322 MHz by 0.14 ns on it). One cycle late is covered by the
             // 16 words of slack below prog_full.
             reg nx_ok;
+            wire nx_ok_d;
             if (k < CHAIN_STAGES - 1) begin : g_next
-                always @(posedge tx_clk) nx_ok <= !c_rst && !st_pfull[k+1] && !st_wbusy[k+1];
+                assign nx_ok_d = !c_rst && !st_pfull[k+1] && !st_wbusy[k+1];
             end else begin : g_last
-                always @(posedge tx_clk) nx_ok <= !c_rst && !xx_pfull && !x_wr_busy;
+                assign nx_ok_d = !c_rst && !xx_pfull && !x_wr_busy_q;
             end
+            always @(posedge tx_clk) nx_ok <= nx_ok_d;
             assign st_rd[k] = !st_empty[k] && !st_rbusy[k] && nx_ok;
-            xpm_fifo_sync #(
-                .FIFO_MEMORY_TYPE("block"), .FIFO_WRITE_DEPTH(CHAIN_DEPTH),
-                .WRITE_DATA_WIDTH(XW), .READ_DATA_WIDTH(XW),
-                .READ_MODE("fwft"), .FIFO_READ_LATENCY(0),
-                .USE_ADV_FEATURES("0002"), .PROG_FULL_THRESH(CHAIN_DEPTH - 16),
-                .PROG_EMPTY_THRESH(10), .WR_DATA_COUNT_WIDTH(1), .RD_DATA_COUNT_WIDTH(1),
-                .ECC_MODE("no_ecc"), .DOUT_RESET_VALUE("0"), .FULL_RESET_VALUE(1),
-                .SIM_ASSERT_CHK(0), .WAKEUP_TIME(0)
-            ) u_st (
-                .rst(c_rst_q[k]), .wr_clk(tx_clk),
-                .wr_en(q_v[k]), .din(q_d[k]), .full(st_full[k]), .prog_full(st_pfull[k]),
-                .wr_rst_busy(st_wbusy[k]), .rd_en(st_rd[k]), .dout(st_dout[k]),
-                .empty(st_empty[k]), .rd_rst_busy(st_rbusy[k]),
-                .sleep(1'b0), .injectsbiterr(1'b0), .injectdbiterr(1'b0),
-                .overflow(), .wr_data_count(), .almost_full(), .wr_ack(),
-                .underflow(), .prog_empty(), .rd_data_count(), .almost_empty(), .data_valid(),
-                .sbiterr(), .dbiterr()
-            );
+            for (j = 0; j < NSL; j = j + 1) begin : g_sl
+                localparam integer LO = j * SLW;
+                localparam integer SW = (j == NSL - 1) ? XW - LO : SLW;
+                wire e_, pf_, wb_, rb_;
+                // each slice reads on its OWN flags (equal to slice 0's,
+                // lockstep): the read enable reaches the RAMs' enables
+                // inside the FIFO, and slice 0's flags driving all four
+                // slices' enables put a slice-to-slice route in that path
+                // (OOC 128-bit: -0.30 ns). Likewise its own copies of the
+                // stage's nx_ok and write valid (q_v[k]): one flop per
+                // stage driving four slices' enables was the next limit
+                // (OOC 512-bit: -0.003 ns). keep: synthesis must not merge
+                // the copies back.
+                (* keep = "true" *) reg nx_ok_s;
+                (* keep = "true" *) reg wv_s;
+                always @(posedge tx_clk) begin
+                    nx_ok_s <= nx_ok_d;
+                    wv_s    <= !c_rst && ((k == 0) ? x_wr : p_v[k > 0 ? k : 1]);
+                end
+                wire rd_ = !e_ && !rb_ && nx_ok_s;
+                (* keep_hierarchy = "yes" *)
+                xpm_fifo_sync #(
+                    .FIFO_MEMORY_TYPE("block"), .FIFO_WRITE_DEPTH(CHAIN_DEPTH),
+                    .WRITE_DATA_WIDTH(SW), .READ_DATA_WIDTH(SW),
+                    .READ_MODE("fwft"), .FIFO_READ_LATENCY(0),
+                    .USE_ADV_FEATURES("0002"), .PROG_FULL_THRESH(CHAIN_DEPTH - 16),
+                    .PROG_EMPTY_THRESH(10), .WR_DATA_COUNT_WIDTH(1), .RD_DATA_COUNT_WIDTH(1),
+                    .ECC_MODE("no_ecc"), .DOUT_RESET_VALUE("0"), .FULL_RESET_VALUE(1),
+                    .SIM_ASSERT_CHK(0), .WAKEUP_TIME(0)
+                ) u_st (
+                    .rst(c_rst_q[k*NSL+j]), .wr_clk(tx_clk),
+                    .wr_en(wv_s), .din(q_d[k][LO +: SW]), .full(), .prog_full(pf_),
+                    .wr_rst_busy(wb_), .rd_en(rd_), .dout(st_dout[k][LO +: SW]),
+                    .empty(e_), .rd_rst_busy(rb_),
+                    .sleep(1'b0), .injectsbiterr(1'b0), .injectdbiterr(1'b0),
+                    .overflow(), .wr_data_count(), .almost_full(), .wr_ack(),
+                    .underflow(), .prog_empty(), .rd_data_count(), .almost_empty(), .data_valid(),
+                    .sbiterr(), .dbiterr()
+                );
+                if (j == 0) begin : g_flags
+                    assign st_empty[k] = e_;
+                    assign st_pfull[k] = pf_;
+                    assign st_wbusy[k] = wb_;
+                    assign st_rbusy[k] = rb_;
+                end
+            end
         end
         assign xx_wr       = q_v[CHAIN_STAGES];
         assign xx_din      = q_d[CHAIN_STAGES];
-        assign x_pfull     = st_pfull[0] || st_wbusy[0];
-        // busy / empty registered: they only gate flush and the empty status,
-        // where clearing a cycle late is conservative (the wide OR of the
-        // stages' reset-busy flags otherwise sat in u_meta's write enable)
-        reg cb_q, ce_q;
+        // registered: the head stage's flags reached the mover's URAM
+        // read enable in one cycle (OOC 128-bit: -0.24 ns). One cycle late
+        // is covered by the 16 words below prog_full (at most UL + 3 words
+        // in flight); reset-busy rises inside the flush window, where
+        // flush_busy already stops the mover.
+        reg x_pfull_q;
+        always @(posedge tx_clk) x_pfull_q <= st_pfull[0] || st_wbusy[0];
+        assign x_pfull     = x_pfull_q;
+        // busy / empty registered twice: once per stage, next to it, then
+        // the OR. They only gate flush and the empty status, where clearing
+        // a cycle or two late is conservative, and rising late is covered:
+        // the stages' reset comes from fl_cnt_t's 32-cycle reset window,
+        // inside the 63 cycles fb_q holds flush_busy high anyway. (A
+        // 1ch build: one stage's reset-busy through the OR reached u_meta's
+        // output-register enable, -0.134 ns at 322 MHz; the per-stage flop
+        // keeps the far stage's route out of that cone.)
+        reg [CHAIN_STAGES-1:0] sb_q;
+        reg cb_q;   // reference (bench), like fb_q
+        reg ce_q;
         always @(posedge tx_clk) begin
-            cb_q <= (|st_wbusy) || (|st_rbusy);
-            ce_q <= (&st_empty) && !(|q_v);
+            sb_q <= st_wbusy | st_rbusy;
+            cb_q <= |sb_q;
+            ce_q <= (&st_empty) && !(|q_v) && !(|p_v);
         end
         assign chain_empty = ce_q;
         assign chain_busy  = cb_q;
+        assign chain_busy_d = |sb_q;
     end endgenerate
     wire [XW-1:0] xq_dout;
     wire          xq_empty, xq_rd, xf_rd, x_rd, x_rd_busy;
@@ -1261,21 +1513,52 @@ module udp_player #(
     );
 
     // =========================================================================
-    // TX domain: ARP replies and status packets on m_axis_ctl
+    // TX domain: ARP replies, status packets and TTL status packets on m_axis_ctl
     // =========================================================================
     localparam [2:0] C_IDLE = 3'd0, C_SUM = 3'd1, C_FOLD = 3'd2, C_B0 = 3'd3,
-                     C_B1 = 3'd4, C_ARP = 3'd5;
+                     C_B1 = 3'd4, C_ARP = 3'd5, C_T = 3'd6;
     reg  [2:0]  st_c;
     reg         arp_pend, seq_pend, eob_fc;
     reg  [47:0] arp_tha;
     reg  [31:0] arp_tpa;
     reg  [63:0] seq_time;
     reg  [7:0]  s_code;
+    reg         s_ttl;                 // the packet being sent is a TTL status packet
     reg  [63:0] s_tsf;
     reg  [31:0] s_cons, last_rep;
     reg  [15:0] ip_id_c, csum_c;
     reg  [19:0] sum_c;
-    reg  [31:0] c_arp, c_spk;
+    reg  [31:0] c_arp, c_spk, c_tpk;
+    reg  [1:0]  t_beat;                // TTL packet: beats 1..4 (0..3 here)
+
+    // TTL records -> TTL status packets (ttl_status_tx.v)
+    wire        ttl_rdy;
+    wire [511:0] ttl_beat;
+    wire [31:0] ttl_disc;
+    wire [2:0]  ttl_n;
+    wire        ttl_take;
+    wire        ctl_hs;
+    wire [31:0] ttl_epoch;
+    generate if (TTL_EN != 0) begin : g_ttl
+        ttl_status_tx u_ttl (
+            .clk(tx_clk), .rstn(tx_aresetn),
+            .s_tdata(s_axis_ttl_tdata), .s_tvalid(s_axis_ttl_tvalid), .s_tready(s_axis_ttl_tready),
+            .cfg(ttl_cfg), .rdy(ttl_rdy), .take(ttl_take), .cons_hi(s_cons[31:16]),
+            .adv((st_c == C_T) && ctl_hs), .adv_last(t_beat == 2'd3), .bi(t_beat),
+            .beat(ttl_beat), .disc(ttl_disc), .n(ttl_n));
+        // TTL_EPOCH: tx_clk resets ended since configuration (no reset)
+        reg [31:0] tep = 32'd0;
+        reg        trst_q = 1'b0;
+        always @(posedge tx_clk) begin
+            trst_q <= tx_aresetn;
+            if (tx_aresetn && !trst_q) tep <= tep + 32'd1;
+        end
+        assign ttl_epoch = tep;
+    end else begin : g_no_ttl
+        assign s_axis_ttl_tready = 1'b0;
+        assign ttl_rdy = 1'b0; assign ttl_beat = 512'd0; assign ttl_disc = 32'd0;
+        assign ttl_n = 3'd0; assign ttl_epoch = 32'd0;
+    end endgenerate
 
     // fc_need is registered (the 32-bit subtract and compare would otherwise
     // sit in front of the status FSM's enables); it is one cycle old, which
@@ -1288,19 +1571,28 @@ module udp_player #(
     wire        ev_avail  = !ev_empty && !ev_rd_busy;
     wire        go_ev     = en_t && ev_avail;
     wire        go_seq    = en_t && !go_ev && seq_pend;
-    wire        go_fc     = en_t && !go_ev && !seq_pend && fc_need && !flush_busy;
-    wire        go_st     = (st_c == C_IDLE) && !arp_pend && (go_ev || go_seq || go_fc);
+    wire        go_fc     = en_t && !go_ev && !seq_pend && fc_need && !flush_busy_s;
+    // TTL last: never ahead of a due FC update (and not merged with one)
+    wire        go_ttl    = en_t && !go_ev && !seq_pend && !(fc_need && !flush_busy_s) && ttl_rdy;
+    wire        go_st     = (st_c == C_IDLE) && !arp_pend && (go_ev || go_seq || go_fc || go_ttl);
+    assign      ttl_take  = (st_c == C_IDLE) && !arp_pend && go_ttl;
 
     // = go_st && go_ev, written without the flow-control terms it cannot
     // depend on (keeps the consumed-count compare off the FIFO read enable)
     always @(*) ev_rd = (st_c == C_IDLE) && !arp_pend && go_ev;
 
-    // Status frame, 66 bytes, byte 0 at bits [7:0].
+    // Status frame, 66 bytes, byte 0 at bits [7:0]. A TTL status packet
+    // (s_ttl) has the same bytes 0..65 with its lengths (IP 274, UDP 254),
+    // w1 0x5A177710 and w4 0x77170000; ttl_status_tx sends bytes 64..287.
+    wire [31:0] sp_w1  = s_ttl ? 32'h5A177710 : sid_t;
+    wire [31:0] sp_w4  = s_ttl ? 32'h77170000 : {24'd0, s_code};
+    wire [15:0] sp_ulen = s_ttl ? 16'd254 : 16'd32;
+    wire [15:0] sp_ilen = s_ttl ? 16'd274 : 16'd52;
     wire [527:0] sp = {
-        s_cons, {24'd0, s_code}, s_tsf[31:0], s_tsf[63:32], sid_t, 32'h5A17A5C0,  // 65..42
-        16'h0000, be16(16'd32), be16(aport_t), be16(sport_t),                        // 41..34 UDP
+        s_cons, sp_w4, s_tsf[31:0], s_tsf[63:32], sp_w1, 32'h5A17A5C0,              // 65..42
+        16'h0000, be16(sp_ulen), be16(aport_t), be16(sport_t),                       // 41..34 UDP
         be32(hip_t), be32(myip_t), be16(csum_c), 8'h11, 8'h40, be16(16'h4000),       // 33..20
-        be16(ip_id_c), be16(16'd52), 8'h00, 8'h45,                                   // 19..14
+        be16(ip_id_c), be16(sp_ilen), 8'h00, 8'h45,                                  // 19..14
         be16(16'h0800), be48(mymac_t), be48(hmac_t)                                  // 13..0
     };
     // ARP reply, 60 bytes.
@@ -1311,19 +1603,33 @@ module udp_player #(
         be16(16'h0806), be48(mymac_t), be48(arp_tha)                               // 13..0
     };
 
-    assign m_axis_ctl_tvalid = (st_c == C_B0) || (st_c == C_B1) || (st_c == C_ARP);
-    assign m_axis_ctl_tlast  = (st_c == C_B1) || (st_c == C_ARP);
+    assign m_axis_ctl_tvalid = (st_c == C_B0) || (st_c == C_B1) || (st_c == C_ARP) || (st_c == C_T);
+    assign m_axis_ctl_tlast  = (st_c == C_B1) || (st_c == C_ARP) || ((st_c == C_T) && (t_beat == 2'd3));
     assign m_axis_ctl_tuser  = 1'b0;
     assign m_axis_ctl_tdata  = (st_c == C_ARP) ? {32'd0, ap} :
-                               (st_c == C_B1)  ? {496'd0, sp[527:512]} : sp[511:0];
+                               (st_c == C_B1)  ? {496'd0, sp[527:512]} :
+                               (st_c == C_T)   ? ttl_beat : sp[511:0];
     assign m_axis_ctl_tkeep  = (st_c == C_ARP) ? {4'h0, {60{1'b1}}} :
-                               (st_c == C_B1)  ? 64'h3 : {64{1'b1}};
-    wire   ctl_hs = m_axis_ctl_tvalid && m_axis_ctl_tready;
+                               (st_c == C_B1)  ? 64'h3 :
+                               ((st_c == C_T) && (t_beat == 2'd3)) ? {32'd0, {32{1'b1}}} : {64{1'b1}};
+    assign ctl_hs = m_axis_ctl_tvalid && m_axis_ctl_tready;
+
+    // the destination: a new commit is applied in C_IDLE, between packets,
+    // then acknowledged (held until the request drops: the four-phase
+    // handshake). A packet granted in that same C_IDLE cycle builds its
+    // header (C_SUM on) from the new values.
+    always @(posedge tx_clk) begin
+        if (dst_req_t && !dst_ack_t && st_c == C_IDLE) begin
+            {hmac_t, hip_t, aport_t} <= dst_t[95:0];
+            dst_ack_t <= 1'b1;
+        end else if (!dst_req_t) dst_ack_t <= 1'b0;
+    end
 
     always @(posedge tx_clk) begin
         if (!tx_aresetn) begin
             st_c <= C_IDLE; arp_pend <= 1'b0; seq_pend <= 1'b0; eob_fc <= 1'b0;
             last_rep <= 32'd0; ip_id_c <= 16'd0; c_arp <= 32'd0; c_spk <= 32'd0;
+            c_tpk <= 32'd0; s_ttl <= 1'b0; t_beat <= 2'd0;
         end else begin
             if (arp_new && !arp_pend) begin   // one outstanding reply; ARP retries
                 arp_pend <= 1'b1; arp_tha <= arp_new_sha; arp_tpa <= arp_new_spa;
@@ -1337,15 +1643,19 @@ module udp_player #(
                     else if (go_st) begin
                         s_code <= go_ev ? ev_dout[71:64] : go_seq ? 8'h04 : 8'h00;
                         s_tsf  <= go_ev ? ev_dout[63:0]  : go_seq ? seq_time : tnow_t;
-                        s_cons   <= consumed_t;
-                        last_rep <= consumed_t;
-                        if (!eob_hit) eob_fc <= 1'b0;
+                        s_cons <= consumed_t;
+                        s_ttl  <= !(go_ev || go_seq || go_fc);
+                        // a TTL packet carries consumed but is not an FC update
+                        if (go_ev || go_seq || go_fc) begin
+                            last_rep <= consumed_t;
+                            if (!eob_hit) eob_fc <= 1'b0;
+                        end
                         if (go_seq && !seq_new) seq_pend <= 1'b0;
                         st_c <= C_SUM;
                     end
                 end
                 C_SUM: begin
-                    sum_c <= 20'h4500 + 20'd52 + {4'd0, ip_id_c} + 20'h4000 + 20'h4011 +
+                    sum_c <= 20'h4500 + {4'd0, sp_ilen} + {4'd0, ip_id_c} + 20'h4000 + 20'h4011 +
                              {4'd0, myip_t[31:16]} + {4'd0, myip_t[15:0]} +
                              {4'd0, hip_t[31:16]} + {4'd0, hip_t[15:0]};
                     st_c <= C_FOLD;
@@ -1355,9 +1665,15 @@ module udp_player #(
                                 {15'd0, (({1'b0, sum_c[15:0]} + {13'd0, sum_c[19:16]}) >> 16)});
                     st_c <= C_B0;
                 end
-                C_B0:  if (ctl_hs) st_c <= C_B1;
+                C_B0:  if (ctl_hs) begin st_c <= s_ttl ? C_T : C_B1; t_beat <= 2'd0; end
                 C_B1:  if (ctl_hs) begin
                     st_c <= C_IDLE; ip_id_c <= ip_id_c + 16'd1; c_spk <= c_spk + 32'd1;
+                end
+                C_T:   if (ctl_hs) begin
+                    t_beat <= t_beat + 2'd1;
+                    if (t_beat == 2'd3) begin
+                        st_c <= C_IDLE; ip_id_c <= ip_id_c + 16'd1; c_tpk <= c_tpk + 32'd1;
+                    end
                 end
                 C_ARP: if (ctl_hs) begin
                     st_c <= C_IDLE; arp_pend <= 1'b0; c_arp <= c_arp + 32'd1;
@@ -1365,7 +1681,7 @@ module udp_player #(
                 default: st_c <= C_IDLE;
             endcase
 
-            if (flush_busy) begin
+            if (flush_busy_s) begin
                 eob_fc <= 1'b0; seq_pend <= 1'b0;
             end
             if (clr_t) begin c_arp <= 32'd0; c_spk <= 32'd0; end
@@ -1403,6 +1719,12 @@ module udp_player #(
     u_s12 (.src_clk(tx_clk), .src_in_bin(c_ugh), .dest_clk(s_axi_aclk), .dest_out_bin(st_ugh_a));
     xpm_cdc_gray #(.DEST_SYNC_FF(3), .WIDTH(32), .REG_OUTPUT(1))
     u_s13 (.src_clk(tx_clk), .src_in_bin(c_uto), .dest_clk(s_axi_aclk), .dest_out_bin(st_uto_a));
+    xpm_cdc_gray #(.DEST_SYNC_FF(3), .WIDTH(32), .REG_OUTPUT(1))
+    u_s14 (.src_clk(tx_clk), .src_in_bin(c_tpk), .dest_clk(s_axi_aclk), .dest_out_bin(st_tpk_a));
+    xpm_cdc_gray #(.DEST_SYNC_FF(3), .WIDTH(32), .REG_OUTPUT(1))
+    u_s15 (.src_clk(tx_clk), .src_in_bin(ttl_disc), .dest_clk(s_axi_aclk), .dest_out_bin(st_tdisc_a));
+    xpm_cdc_gray #(.DEST_SYNC_FF(3), .WIDTH(32), .REG_OUTPUT(1))
+    u_s16 (.src_clk(tx_clk), .src_in_bin(ttl_epoch), .dest_clk(s_axi_aclk), .dest_out_bin(st_tep_a));
 
     wire playing_d = (pst != P_IDLE);
     wire bufempty_d = xq_empty && !pf_v && !(is12_d && e_q == 2'd3);

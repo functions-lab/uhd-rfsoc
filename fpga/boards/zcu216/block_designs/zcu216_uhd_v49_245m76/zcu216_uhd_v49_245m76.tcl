@@ -62,7 +62,8 @@
 # stream) is unused with tready = 1, udp_player s_axis_dma (an alternative
 # DAC source) is idle with tvalid = 0, so dac_src = 0 plays silence.
 #
-#   udp_streamer (ADC frames) + udp_player (ARP/status) -> axis_pkt_arb -> cmac_100g TX
+#   udp_streamer (ADC frames) + udp_player (ARP/status/TTL status) -> axis_pkt_arb -> cmac_100g TX
+#   udp_streamer m_axis_ttl (TTL event records) -> udp_player s_axis_ttl
 #   cmac_100g RX -> udp_player (ARP requests, TX sample packets)
 #
 # Wire format and control: the Protocol (top AGENTS.md). Addresses (AXI-Lite, pl_clk0):
@@ -147,6 +148,8 @@ proc create_hier_cell_eth100g { parentCell nameHier {nch 1} {beat_w 128} {bf_pip
   create_bd_intf_pin -mode Slave  -vlnv xilinx.com:interface:aximm_rtl:1.0 S_AXI_FREQ
   create_bd_pin -dir I -from 31 -to 0 refclk_khz
   create_bd_pin -dir I -from 31 -to 0 usrclk_khz
+  create_bd_pin -dir I -from 7 -to 0 ttl_in
+  create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:gpio_rtl:1.0 ttl_out
   create_bd_pin -dir O -from 3 -to 0 sfp_tx_disable_b
 
   # ---- cells
@@ -250,6 +253,18 @@ proc create_hier_cell_eth100g { parentCell nameHier {nch 1} {beat_w 128} {bf_pip
 
   # ---- shared time base, CMAC control/status
   connect_bd_net [get_bd_pins udp_streamer/adc_time] [get_bd_pins udp_player/adc_time]
+  # TTL event inputs: PMOD0_0..7, timestamped by udp_streamer; its event
+  # records (m_axis_ttl + the ttl_cfg sideband, tx_clk) go to udp_player,
+  # which sends them as TTL status packets (ttl_status_tx.v) on the 100G link.
+  set_property CONFIG.TTL_N 8 [get_bd_cells udp_streamer]
+  connect_bd_net [get_bd_pins ttl_in] [get_bd_pins udp_streamer/ttl_in]
+  # Timed TTL outputs (ttl_out.v): PMOD1_0..7, a gpio interface (TRI_O /
+  # TRI_T / TRI_I): the wrapper puts an IOBUF on every pin; high-Z until the
+  # host enables a pin (TTL_OUT_OE)
+  set_property CONFIG.TTL_OUT_N 8 [get_bd_cells udp_streamer]
+  connect_bd_intf_net [get_bd_intf_pins ttl_out] [get_bd_intf_pins udp_streamer/ttl_out]
+  connect_bd_intf_net [get_bd_intf_pins udp_streamer/m_axis_ttl] [get_bd_intf_pins udp_player/s_axis_ttl]
+  connect_bd_net [get_bd_pins udp_streamer/ttl_cfg] [get_bd_pins udp_player/ttl_cfg]
   connect_bd_net [get_bd_pins cmac_gpio/gpio_io_o] [get_bd_pins cmac_ctl]
   connect_bd_net [get_bd_pins cmac_status] [get_bd_pins cmac_gpio/gpio2_io_i]
   set aligned [create_bd_cell -type ip -vlnv [v49_vlnv xilinx.com:ip:xlslice:1.0] cmac_aligned]
@@ -3040,6 +3055,8 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   # the CMAC side: external ports, wired to cmac_100g in the RTL top
   # (v49_gen_top in fpga/flow/build.tcl)
   create_bd_port -dir O -from 3 -to 0 sfp_tx_disable_b
+  create_bd_port -dir I -from 7 -to 0 ttl_in
+  create_bd_intf_port -mode Master -vlnv xilinx.com:interface:gpio_rtl:1.0 ttl_out
   connect_bd_net [get_bd_ports sfp_tx_disable_b] [get_bd_pins eth100g/sfp_tx_disable_b]
   create_bd_port -dir I -type clk -freq_hz 322265625 cmac_usr_clk
   set p [create_bd_port -dir I -type rst cmac_usr_rstn]
@@ -3056,6 +3073,8 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   create_bd_port -dir I -from 31 -to 0 cmac_status
   connect_bd_net [get_bd_ports cmac_ctl] [get_bd_pins eth100g/cmac_ctl]
   connect_bd_net [get_bd_ports cmac_status] [get_bd_pins eth100g/cmac_status]
+  connect_bd_intf_net [get_bd_intf_ports ttl_out] [get_bd_intf_pins eth100g/ttl_out]
+  connect_bd_net [get_bd_ports ttl_in] [get_bd_pins eth100g/ttl_in]
   create_bd_port -dir I -from 31 -to 0 cmac_refclk_khz
   create_bd_port -dir I -from 31 -to 0 cmac_usrclk_khz
   connect_bd_net [get_bd_ports cmac_refclk_khz] [get_bd_pins eth100g/refclk_khz]

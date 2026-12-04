@@ -83,7 +83,7 @@ wait
 reap
 
 echo "== summary: $BOARD ($STEP)"
-bad=0
+bad=0; nbad=0; nall=0
 for b in "${SEL[@]}"; do
     read -r n f fs strategy <<< "$b"; name=$(name_of "$n" "$f" "$fs")
     l=$LOGS/$name.log; [ -f "$l" ] || continue
@@ -95,7 +95,17 @@ for b in "${SEL[@]}"; do
     else
         [ "$st" = "exit 0" ] && res=OK || { res=FAILED; bad=1; }
     fi
+    nall=$((nall + 1)); [ "$res" = OK ] || nbad=$((nbad + 1))
     printf "%-38s %-7s %s\n" "$name" "$res" \
         "$(grep -hE '^WNS|^ERROR|error:' "$l" | tail -1 | cut -c1-120)"
 done
+# A build that missed timing (TIMING: setup, hold or pulse width; its .bit is
+# in bitstreams_timing_fail/) or failed makes this exit 1, so `make
+# templates` / `make ladder` end in "make: *** [...] Error 1": that is the
+# verdict, not a flow fault (as when a 1ch image missed setup).
+if [ "$bad" != 0 ]; then
+    echo "ladder: $nbad of $nall build(s) not OK (TIMING = timing not met, FAILED = no bitstream): exit 1"
+else
+    echo "ladder: all $nall build(s) OK"
+fi
 exit $bad

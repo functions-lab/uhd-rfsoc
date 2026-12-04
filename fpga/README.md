@@ -88,7 +88,7 @@ In `build/<board>/` (`build/pynq<v>/<board>/` with `PYNQ=<v>`):
 | path | what |
 |---|---|
 | `bitstreams/<name>.{bit,hwh}` | the builds that met timing, with their timing and utilization reports: **deploy these** |
-| `bitstreams_timing_fail/` | builds that missed timing: never deploy these |
+| `bitstreams_timing_fail/` | builds that missed timing (setup, hold, pulse width) or, with TTL outputs, whose pad report is incomplete (not every pin's clock-to-pad found): never deploy these |
 | `logs/<name>.log` | one log per build |
 
 `templates` and `ladder` end with one summary line per build (`OK`, `TIMING`

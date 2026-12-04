@@ -8,6 +8,12 @@
                      little-endian words of section 7).
   S <hex>            (--integ) udp_streamer frames that went through
                      axis_pkt_arb: every one intact, none lost or duplicated.
+  T <hex>            TTL status packets (ttl_status_tx.v, TTL revision 2; 288
+                     bytes, word 1 0x5A177710): Ethernet/IPv4 with checksum
+                     and the IP id shared with the status packets, UDP, words
+                     0/1/4, the TTL header, zero slots past n. Not FC: they
+                     take no part in the consumed checks. (The testbench
+                     checks every record against its source.)
 
 Status events are tied to the DAC trace: BURST_ACK carries the tick of the
 burst's last beat, TIME_ERROR the tick it actually started, UNDERFLOW the tick
@@ -155,6 +161,44 @@ class Status:
         self.ok = True
 
 
+HOST_MAC2, HOST_IP2, ASYNC_PORT2 = bytes.fromhex("0a0000000002"), bytes([192, 168, 5, 9]), 50000
+TTL_SID, TTL_CODE, TTL_MAGIC = 0x5A177710, 0x77170000, 0x5A17771E
+
+
+def check_ttl(f, where):
+    """A TTL status packet; returns n (records) or None."""
+    if len(f) != 288:
+        return err(f"{where}: TTL packet length {len(f)}")
+    dst = (f[0:6], f[30:34], struct.unpack("!H", f[36:38])[0])
+    # (ff..ff, HOST_IP, ASYNC_PORT): the reset destination after the s_axi reset case
+    if dst not in ((HOST_MAC, HOST_IP, ASYNC_PORT), (HOST_MAC2, HOST_IP2, ASYNC_PORT2),
+                   (b"\xff" * 6, HOST_IP, ASYNC_PORT)):
+        return err(f"{where}: TTL destination {dst} is not one committed unit")
+    if f[6:12] != MY_MAC or f[12:14] != b"\x08\x00" or f[26:30] != MY_IP:
+        return err(f"{where}: TTL source {f[6:14].hex()} {f[26:30].hex()}")
+    ip = f[14:34]
+    if not ip_ok(ip):
+        return err(f"{where}: TTL IPv4 checksum")
+    ver, tos, tlen, ident, frag, ttl, proto = struct.unpack("!BBHHHBB", ip[:10])
+    if (ver, tos, tlen, frag, ttl, proto) != (0x45, 0, 274, 0x4000, 64, 17):
+        return err(f"{where}: TTL IPv4 fields {ip.hex()}")
+    if Status.last_id is not None and ident != (Status.last_id + 1) & 0xFFFF:
+        err(f"{where}: TTL IP id {ident} after {Status.last_id} (one counter with the status packets)")
+    Status.last_id = ident
+    sport, _, ulen, ucs = struct.unpack("!4H", f[34:42])
+    if (sport, ulen, ucs) != (SRC_PORT, 254, 0):
+        return err(f"{where}: TTL UDP {sport} {ulen} {ucs}")
+    magic, sid, _, _, code, _ = struct.unpack("<6I", f[42:66])
+    if (magic, sid, code) != (MAGIC, TTL_SID, TTL_CODE):
+        return err(f"{where}: TTL words 0/1/4 {magic:#x} {sid:#x} {code:#x}")
+    tmagic, _, _, n, nin, ticks, rev = struct.unpack("<IIIBBHB", f[66:83])
+    if tmagic != TTL_MAGIC or not 1 <= n <= 6 or nin != 8 or rev != 2 or any(f[83:96]):
+        return err(f"{where}: TTL header {f[66:96].hex()}")
+    if any(f[96 + 32 * n:]):
+        return err(f"{where}: TTL slots past n = {n} not zero")
+    return n
+
+
 def check_streamer_frame(f, where, state, ts=1, sfmt=0):
     """udp_streamer frame, test pattern on: sample t = (t & 0xFFFF, ~t),
     converted to the streamer's format sfmt."""
@@ -208,8 +252,10 @@ def main():
     flushed = set()
     quiesce = []               # (index into status, consumed)
     epoch_start = [0]          # status index at which consumed restarts from 0
+    stall_win = []             # ("on" / "off", status index): the bench stalls the output
     st_state = {}
     nstr = 0
+    nttl = nttl_recs = 0
     end_errors = None
     integ_line = None
 
@@ -231,6 +277,11 @@ def main():
                 if s.ok:
                     s.where, s.nbeats = where, len(beats)
                     status.append(s)
+        elif line.startswith("T "):
+            n = check_ttl(bytes.fromhex(line[2:]), where)
+            if n:
+                nttl += 1
+                nttl_recs += n
         elif line.startswith("S "):
             nstr += 1
             check_streamer_frame(bytes.fromhex(line[2:]), where, st_state, ts, sfmt)
@@ -271,6 +322,11 @@ def main():
             quiesce.append((line.split()[2], len(status), int(line.split()[4])))
         elif line.startswith("# flush"):
             epoch_start.append(len(status))
+        elif line.startswith("# fc_stall"):
+            # the bench holds the status output (storm phase 3, b1_stall):
+            # FC updates wait up to 1024 cycles, their consumed step is not
+            # bounded (the bench's own FC-wait check skips that phase too)
+            stall_win.append((line.split()[2], len(status)))
         elif line.startswith("# end errors"):
             end_errors = int(line.split()[3])
         elif line.startswith("# integ"):
@@ -299,11 +355,20 @@ def main():
     # consumed is free-running across flushes; a flush credits the flushed
     # words in one step, so the first report after it is exempt from the bound
     after_flush = set(epoch_start[1:])
+    stalled, on = set(), None
+    for what, idx in stall_win:
+        if what == "on":
+            on = idx
+        elif on is not None:
+            stalled.update(range(on, idx + 1))     # (the first report after the stalls too)
+            on = None
+    if on is not None:
+        stalled.update(range(on, len(status)))
     maxstep, prev = 0, 0
     for i, s in enumerate(status):
         if s.cons < prev:
             err(f"{s.where}: consumed went back {prev} -> {s.cons}")
-        if i not in after_flush:
+        if i not in after_flush and i not in stalled:
             maxstep = max(maxstep, s.cons - prev)
             if fci is not None and s.cons - prev > fci + FC_SLACK:
                 err(f"{s.where}: consumed jumped {prev} -> {s.cons} (FC_INTERVAL {fci})")
@@ -315,6 +380,7 @@ def main():
     ncode = {c: sum(1 for s in status if s.code == c) for c in (0, 1, 2, 4, 8)}
     print(f"status packets: {len(status)}  by code {ncode}  largest consumed step {maxstep}"
           f" (FC_INTERVAL {fci})")
+    print(f"TTL status packets: {nttl} checked, {nttl_recs} records")
 
     if integ:
         print(f"streamer frames: {nstr} checked through the arbiter")

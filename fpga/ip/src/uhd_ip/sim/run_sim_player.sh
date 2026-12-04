@@ -27,14 +27,15 @@ run() {   # $1 = build dir, $2 = TICK_STEP, $3 = M_WIDTH, $4 = FMT, rest = extra
     xvlog -sv "$XPM/xpm_cdc/hdl/xpm_cdc.sv" "$XPM/xpm_memory/hdl/xpm_memory.sv" \
               "$XPM/xpm_fifo/hdl/xpm_fifo.sv" --work xpm=xsim.dir/xpm > xvlog_xpm.log
     xvlog "$VIVADO_ROOT/data/verilog/src/glbl.v" "$HERE/../src/udp_player.v" \
-          "$HERE/../src/axis_pkt_arb.v" "$HERE/../src/udp_streamer.v" > xvlog_rtl.log
-    xvlog -sv "$@" "$HERE/tb_udp_player.sv" > xvlog_tb.log
+          "$HERE/../src/ttl_status_tx.v" "$HERE/../src/axis_pkt_arb.v" \
+          "$HERE/../src/udp_streamer.v" "$HERE/../src/ttl_out.v" > xvlog_rtl.log
+    xvlog -sv "$@" "$HERE/tb_udp_player.sv" > xvlog_tb.log || { grep ERROR xvlog_tb.log; exit 1; }
     xelab -L xpm -debug off --timescale 1ns/1ps -generic_top "TICK_STEP=$ts" \
           -generic_top "M_WIDTH=$w" -generic_top "FMT=$f" -generic_top "FAST=${FAST:-0}" \
           -generic_top "TXBW=${TXBW:-256}" -generic_top "CHAIN=${CHAIN:-0}" \
-          -generic_top "CHAIN_D=${CHAIN_D:-64}" tb_udp_player glbl -s tb > xelab.log
+          -generic_top "CHAIN_D=${CHAIN_D:-64}" tb_udp_player glbl -s tb > xelab.log || { grep ERROR xelab.log; exit 1; }
     xsim tb -runall -log xsim.log > /dev/null
-    grep -E "ERROR|Fatal|TB_ERRORS|DMA|FRAMES_SENT|INTEG|overflow:" xsim.log || true
+    grep -E "ERROR|Fatal|TB_ERRORS|DMA|FRAMES_SENT|INTEG|overflow:|TTL" xsim.log || true
     cd "$HERE"
 }
 

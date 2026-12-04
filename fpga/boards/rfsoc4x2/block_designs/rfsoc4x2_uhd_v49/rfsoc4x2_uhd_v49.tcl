@@ -162,6 +162,10 @@ proc create_hier_cell_eth100g { parentCell nameHier {nch 1} {beat_w 128} {bf_pip
                            CONFIG.XFER_DEPTH   [dict get $tb XFER_DEPTH] \
                            CONFIG.CHAIN_STAGES [dict get $tb CHAIN_STAGES] \
                            CONFIG.CHAIN_DEPTH  [dict get $tb CHAIN_DEPTH]] $up
+  # no TTL inputs on this board (udp_streamer TTL_N 0, s_axis_ttl / ttl_cfg
+  # unconnected): udp_player without its TTL status sender (TTL_EN 0 saves
+  # its ~3.3k flops; the TTL registers read 0)
+  set_property CONFIG.TTL_EN 0 $up
 
   set gpio [create_bd_cell -type ip -vlnv [v49_vlnv xilinx.com:ip:axi_gpio:2.0] cmac_gpio]
   set_property -dict [list \

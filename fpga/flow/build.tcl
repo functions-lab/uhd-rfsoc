@@ -22,8 +22,8 @@
 #   fpga/ip/src/cmac_100g             CMAC + GT wrapper RTL (board_cmac_lanes)
 # Output: fpga/build/<board>/bitstreams/<board>_v49_<N>ch_qsfp_f<F>_fs<fs>.{bit,hwh}
 #         (fs with its decimal point as p: _fs2457p6) with its timing and
-#         utilization reports; a build that misses timing goes to
-#         bitstreams_timing_fail/ instead. The Vivado project
+#         utilization reports; a build that misses timing (setup, hold or
+#         pulse width) goes to bitstreams_timing_fail/ instead. The Vivado project
 #         (fpga/build/<board>/<name>_proj) is deleted once the bitstream is out
 #         unless V49_KEEP_PROJ=1 is in the environment.
 #
@@ -203,6 +203,56 @@ proc v49_gen_top {wrapper out link ties} {
   puts "V49_TOP ${design}_top: [expr {[llength $ports] - [llength $have]}] pass-through ports, [llength $have] CMAC nets"
 }
 
+# Per-pin clock-to-pad of the timed TTL outputs (ZCU216 PMOD1, ttl_out.v
+# in uhd_ip): their last flops are fabric flops (the HD bank's I/O-logic flops
+# cannot run at the converter clock), so the delay to each pad is a route,
+# bounded by the board XDC (set_max_delay -datapath_only) and written here
+# per build. -> 1 if the design has TTL outputs (its ttl_out_tri_io ports or
+# any u_tout cell: either alone is a broken design and fails the pad
+# verdict), else 0 and nothing written.
+proc v49_ttl_out_pads {file {inst *u_tout*}} {
+  set ports [get_ports -quiet {ttl_out_tri_io[*]}]
+  set cells [get_cells -quiet -hier -filter "NAME =~ $inst"]
+  if {[llength $ports] == 0 && [llength $cells] == 0} { return 0 }
+  set f [open $file w]
+  puts $f "# ttl_out (Protocol 3g): the last fabric flops (o_q level, t_q tri-state; adc_clk) -> pad"
+  puts $f "# datapath delay in ns (clock-to-out + route + output buffer; no clock latency):"
+  puts $f "# max = slow corner, min = fast corner. The pin moves this long after the adc_clk edge of"
+  puts $f "# its beat (plus the clock's own insertion delay, common to all pins)."
+  puts $f [format "%-20s %-12s %8s %8s %-12s %8s %8s" port level_from max min tri_from max min]
+  set lo 1e9; set hi -1e9; set n 0
+  foreach p [lsort -dictionary $ports] {
+    set row [list $p]
+    foreach kind {o_q t_q} {
+      set cells [get_cells -quiet -hier -filter "NAME =~ */${kind}_reg* && NAME =~ $inst"]
+      set pmax [get_timing_paths -quiet -from $cells -to $p -max_paths 1 -delay_type max]
+      set pmin [get_timing_paths -quiet -from $cells -to $p -max_paths 1 -delay_type min]
+      if {[llength $pmax] == 0} { lappend row - - -; continue }
+      set dmax [get_property DATAPATH_DELAY $pmax]; set dmin [get_property DATAPATH_DELAY $pmin]
+      lappend row [file tail [get_cells -of [get_property STARTPOINT_PIN $pmax]]] $dmax $dmin
+      if {$kind eq "o_q"} { set lo [expr {min($lo, $dmax)}]; set hi [expr {max($hi, $dmax)}]; incr n }
+    }
+    puts $f [eval format [list "%-20s %-12s %8s %8s %-12s %8s %8s"] $row]
+  }
+  if {$n > 0} {
+    set line [format "V49_TTL_PADS pins=%d level max-corner clock-to-pad %.3f..%.3f ns, spread %.3f ns" $n $lo $hi [expr {$hi - $lo}]]
+    puts $f $line; puts $line
+  }
+  # where the flops are: fabric (SLICE) sites, never the I/O logic
+  set io 0
+  foreach c [get_cells -quiet -hier -filter "(NAME =~ */o_q_reg* || NAME =~ */t_q_reg*) && NAME =~ $inst"] {
+    set st [get_property -quiet SITE_TYPE [get_sites -quiet -of_objects $c]]
+    if {[string match *IOLOGIC* $st]} { incr io }
+  }
+  set line "V49_TTL_PADS flops in I/O logic: $io (must be 0: HD-bank I/O flops have an 8 ns minimum period)"
+  puts $f $line; puts $line
+  close $f
+  return 1
+}
+
+# v49_timing_verdict, v49_pads_verdict: plain Tcl (tclsh-tested)
+source $flow/verdicts.tcl
+
 proc v49_write_outputs {proj_name design_name variant xdc_nets} {
   # the XDC finds these nets by pattern (one file for every design name):
   # each must have matched exactly one net
@@ -214,6 +264,8 @@ proc v49_write_outputs {proj_name design_name variant xdc_nets} {
   }
   report_timing_summary -file ./$proj_name/timing_summary.rpt
   report_utilization    -file ./$proj_name/utilization.rpt
+  report_pulse_width    -file ./$proj_name/pulse_width.rpt
+  set has_tout [v49_ttl_out_pads ./$proj_name/ttl_out_pads.rpt]
   file mkdir ./$proj_name/bitstream
   file copy -force ./$proj_name/$proj_name.runs/impl_1/${design_name}_top.bit \
       ./$proj_name/bitstream/${design_name}${variant}.bit
@@ -222,17 +274,28 @@ proc v49_write_outputs {proj_name design_name variant xdc_nets} {
   # a timing-clean build's pair lands in bitstreams/ (what
   # rfsoc/push_bitstreams.sh copies); one that missed timing goes to
   # bitstreams_timing_fail/ instead, so it can never replace a good one
-  set wns [get_property STATS.WNS [get_runs impl_1]]
-  set whs [get_property STATS.WHS [get_runs impl_1]]
-  set dest [expr {($wns >= 0 && $whs >= 0) ? "./bitstreams" : "./bitstreams_timing_fail"}]
+  lassign [v49_timing_verdict ./$proj_name/timing_summary.rpt] ok wns whs wpws met
+  # with TTL outputs the pad report must show every pin's
+  # clock-to-pad (pins=8, no "-" row): else the outputs' timing is unproven
+  # and the build is not OK either
+  set ptxt ""
+  if {[file exists ./$proj_name/ttl_out_pads.rpt]} {
+    set f [open ./$proj_name/ttl_out_pads.rpt]; set ptxt [read $f]; close $f
+  }
+  lassign [v49_pads_verdict $has_tout $ptxt] pads_ok pads_why
+  puts "V49_TTL_PADS verdict: [expr {$pads_ok ? {OK} : {FAIL}}] ($pads_why)"
+  set ok [expr {$ok && $pads_ok}]
+  set dest [expr {$ok ? "./bitstreams" : "./bitstreams_timing_fail"}]
   file mkdir $dest
   foreach ext {bit hwh} {
     file copy -force ./$proj_name/bitstream/${design_name}${variant}.$ext $dest/
   }
-  foreach r {timing_summary utilization} {
-    file copy -force ./$proj_name/$r.rpt $dest/${design_name}${variant}.$r.rpt
+  foreach r {timing_summary utilization pulse_width ttl_out_pads} {
+    if {[file exists ./$proj_name/$r.rpt]} {
+      file copy -force ./$proj_name/$r.rpt $dest/${design_name}${variant}.$r.rpt
+    }
   }
-  puts "WNS: $wns  WHS: $whs  -> $dest"
+  puts "WNS: $wns  WHS: $whs  WPWS: $wpws  all constraints met: [expr {$met ? {yes} : {no}}]  TTL pads: [expr {$pads_ok ? {ok} : "FAIL ($pads_why)"}]  -> $dest"
   # the design is its .tcl/.xdc: drop the project (several GB) once its
   # outputs are copied out
   if {!([info exists ::env(V49_KEEP_PROJ)] && $::env(V49_KEEP_PROJ) eq "1")} {

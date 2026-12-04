@@ -36,5 +36,51 @@ Design rules and board facts of the ZCU216 builds; the flow rules are in
   measurement (the daemon refuses to serve otherwise, and retries: MTS can
   fail its first attempt after a reboot). A tile whose converter clock is
   not good is refused unless `--allow-unlocked`.
+- Wiring (PMOD roles; the rule for users): PMOD0 = eight TTL INPUTS,
+  PMOD1 = eight timed TTL OUTPUTS (ARTIQ-style). TTL sources to PMOD0
+  pins, TTL consumers to PMOD1 pins, ground to a PMOD ground pin. 3.3 V
+  logic on the headers (the level translators' header side; the FPGA bank
+  88 is 1.8 V), never 5 V. Every input is alike (input 0 too); every input
+  can be enabled at once (mask 255) and `get_ttl active` /
+  `ttl_check.py --inputs auto` say which toggled. An unconnected PMOD pin
+  reads HIGH and static (measured on a ZCU216 with an earlier image, whose
+  inputs were on PMOD1: with one wire on PMOD1_0 the other seven read
+  `levels=254` and gave 0 edges in 5 s). Earlier unpublished images had the
+  TTL inputs on PMOD1 and no outputs; the daemon reports `info`
+  `ttl_pins=pmod0` and `ttl_out=8` for the current ones.
+- TTL inputs: `ttl_in[0..7]` = PMOD0_0..7 (G15 G16 H14 H15 G13 H13 J13
+  J14, bank 88, LVCMOS18, false paths; pins from the ZCU216 master XDC),
+  udp_streamer `TTL_N` 8, both designs (every channel count): eight plain
+  TTL inputs, one 3-flop synchroniser per pin into the TTL stamper (all
+  eight pins one bit-parallel path). `m_axis_ttl` + `ttl_cfg` go to
+  udp_player `s_axis_ttl` / `ttl_cfg` (TTL status packets, TTL
+  revision 2).
+- TTL outputs (`src/ttl_out.v` in uhd_ip): `ttl_out[0..7]` = PMOD1_0..7 (L17 M17 M14
+  N14 M15 N15 M16 N16, bank 88, LVCMOS18), udp_streamer `TTL_OUT_N` 8: its
+  `ttl_out` gpio interface is made external, the wrapper puts an IOBUF on
+  each pin (top-level port `ttl_out_tri_io[7:0]`, checked by generating the
+  wrapper); value and tri-state flops in the fabric (packed
+  into HDIOLOGIC with IOB / IOB_TRI_REG, whose 8 ns minimum period fails
+  the pulse-width check at 312.5 MHz: a test top with ttl_out + IOBUFs on
+  these pins, -4.8 ns on 16 endpoints, and earlier builds that packed
+  them: WPWS -4.800); so IOB "FALSE" on them, flop -> pad bounded in the XDC
+  (level <= 4.0 ns, tri-state <= 8.0 ns, set_max_delay -datapath_only; the
+  test top at 312.5 MHz: 2.95 .. 3.17 ns, WPWS +1.058, all met), reported
+  per pin by every build (`<name>.ttl_out_pads.rpt`), so the pin time is
+  the RTL's D_OUT plus that constant, and the loopback constant C is
+  measured per build on hardware; the input synchronisers' first flops
+  (pin_s1) are fabric flops too (IOB "FALSE"); the read-back is a false
+  path. The flow files an image as good only with setup, hold AND pulse
+  width met and, with TTL outputs in the design, the pad report complete:
+  pins=8, a clock-to-pad for every pin's level and tri-state path (no "-"),
+  no I/O-logic flops (flow/verdicts.tcl, tclsh-tested: `make test-flow`). High-Z from configuration until TTL_OUT_OE. UNVERIFIED ON
+  HARDWARE: nobody has yet driven a ZCU216 PMOD pin outward through the
+  board's level shifter; the first hardware test measures whether it drives
+  and its rise / fall times. Jumper J27 (open by default) would tie
+  PMOD1_0 / PMOD1_1 to the MSP430: keep it open.
+- The RFSoC 4x2 designs have no TTL inputs (`TTL_N` 0, udp_player
+  `TTL_EN` 0) and no TTL outputs (`TTL_OUT_N` 0). The headers' numbering,
+  the level shifters and their 5 V tolerance are not verified against the
+  ZCU216 schematic (the XDC says so).
 - Implementation strategy per build: `builds.txt` (the 512-bit-beat
   templates need Performance_ExtraTimingOpt for the 322 MHz CMAC-side paths).

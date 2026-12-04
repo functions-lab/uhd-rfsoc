@@ -26,6 +26,10 @@ set wparam [expr {$mod eq "udp_streamer" ? "S_WIDTH" : "M_WIDTH"}]
 set gen [list -generic $wparam=$width -generic TICK_STEP=1]
 foreach g [lrange $argv 4 end] { lappend gen -generic $g }
 read_verilog $src/$mod.v
+# udp_player's TTL status packets
+if {$mod eq "udp_player"} { read_verilog $src/ttl_status_tx.v }
+# udp_streamer's timed TTL outputs
+if {$mod eq "udp_streamer"} { read_verilog $src/ttl_out.v }
 synth_design -top $mod -part xczu49dr-ffvf1760-2-e -mode out_of_context {*}$gen
 
 create_clock -name adc_clk -period [format %.4f [expr {1000.0 / $adcmhz}]] [get_ports adc_clk]

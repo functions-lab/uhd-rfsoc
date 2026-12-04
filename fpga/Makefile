@@ -10,6 +10,7 @@
 #   make BOARD=<b> list                             the builds and what is built
 #   make BOARD=<b> clean                            delete the build directory
 #   make versions                                   the PYNQ versions and their Vivado releases
+#   make test-flow                                  the build verdicts (timing, TTL pads) under tclsh
 #   options: PYNQ=<v> (the image to build for; default 2.7 = Vivado 2021.1)
 #            BUILD_DIR=<dir> (default build/<b>, or build/pynq<v>/<b> for another PYNQ)
 #            MAXPAR=2 (builds at a time) JOBS=6 (threads each) STRATEGY=<impl strategy>
@@ -30,7 +31,7 @@ OUT    := $(abspath $(BUILD_DIR))
 # what build.tcl / ladder.sh take from the environment
 V49_ENV = V49_VIVADO=$(VIVADO_VERSION) V49_PYNQ=$(PYNQ) V49_OUT=$(OUT)
 
-.PHONY: help package templates bitstream ladder list clean versions check-board check-vivado
+.PHONY: help package templates bitstream ladder list clean versions check-board check-vivado test-flow
 help:
 	@sed -n '1,/^BOARDS/p' Makefile | grep '^#' | sed 's/^# \{0,1\}//'
 	@echo "boards: $(BOARDS)"
@@ -47,6 +48,9 @@ versions:
 	@printf "%-6s %-8s %s\n" PYNQ Vivado "build directory (BOARD=<b>)"; \
 	for p in $$(flow/versions.sh pynqs); do \
 	    printf "%-6s %-8s %s\n" $$p $$(flow/versions.sh vivado $$p) $$(flow/versions.sh builddir $$p '<b>'); done
+
+test-flow:
+	tclsh flow/test_verdicts.tcl
 
 package: check-vivado
 	$(MAKE) -C ip/src/uhd_ip package

@@ -127,11 +127,12 @@ module tb_udp_streamer #(parameter int TICK_STEP = 1, parameter int S_WIDTH = 12
             in_frame = !m_tlast;
             for (b = 0; b < 64; b = b + 1)
                 if (m_tkeep[b]) begin
-                    $fwrite(fd, "%02x", m_tdata[8*b +: 8]);
+                    if (fd != 0) $fwrite(fd, "%02x", m_tdata[8*b +: 8]);
                     flen = flen + 1;
                 end
             if (m_tlast) begin
-                $fwrite(fd, "\n"); nframes = nframes + 1; flen = 0;
+                if (fd != 0) $fwrite(fd, "\n");
+                nframes = nframes + 1; flen = 0;
             end
         end
     end
@@ -225,8 +226,82 @@ module tb_udp_streamer #(parameter int TICK_STEP = 1, parameter int S_WIDTH = 12
         $fwrite(fd, "# overflows16 %0d\n", rd);
         $display("FRAMES=%0d BUBBLES=%0d FULL_WRITES=%0d", nframes, bubbles, full_wr);
         $fclose(fd);
+        fd = 0;                                 // later cases' frames are not dumped
         if (bubbles != 0) $fatal(1, "TX bubbles inside a frame");
         if (full_wr != 0) $fatal(1, "FIFO written while full");
+
+        // STREAM_CMD back to back: a write is taken once the read-back busy
+        // bit [0] is 0, and every write so taken reaches the adc domain (a
+        // stop in IDLE is counted and changes nothing else). Without the busy
+        // bit (it read 0) the next write could land while the acknowledge was
+        // still high and was lost.
+        begin
+            int c0, polls;
+            axi_rd(8'h74, rd); c0 = rd;
+            for (int k = 0; k < 12; k++) begin
+                axi_wr(8'h08, 32'h100);
+                // the race: poll as soon as the request drops (the
+                // acknowledge is still crossing back then)
+                wait (!dut.cmd_send_a);
+                polls = 0;
+                do begin axi_rd(8'h08, rd); polls++; end while (rd[0] && polls < 1000);
+                if (rd[0]) $fatal(1, "STREAM_CMD busy stuck");
+            end
+            repeat (40) @(posedge axi_clk);
+            axi_rd(8'h74, rd);
+            if (rd - c0 !== 12) $fatal(1, "STREAM_CMD: %0d of 12 back-to-back commands taken", rd - c0);
+            $display("STREAM_CMD back to back: 12 of 12 taken");
+        end
+
+        // STREAM_CMD pending slot: two writes with no busy poll between
+        // them -- start now (continuous), then stop -- are both executed, in
+        // order: the stream runs, then ends. A third write (a stop) is taken
+        // into the slot if it has been freed, else ignored; the white-box
+        // count of ignored writes (a write landing while one is pending and
+        // the crossing busy) must match the commands taken.
+        begin
+            int c0, ran, polls, ign, nw, ign12;
+            bit was_full, was_busy;
+            axi_rd(8'h74, rd); c0 = rd;
+            ran = 0; ign = 0; nw = 0; ign12 = 0;
+            fork
+                begin : watch_run
+                    forever begin @(posedge adc_clk); if (dut.st_d == 2'd2) ran = 1; end
+                end
+                begin : watch_ign
+                    forever begin
+                        @(posedge axi_clk);
+                        if (dut.aw_seen && dut.w_seen && !dut.s_axi_bvalid && dut.wr_addr[7:2] == 6'h02) begin
+                            nw++;
+`ifndef OLD_RTL
+                            if (dut.cmd_pend && (dut.cmd_send_a || dut.cmd_rcv_a)) begin ign++; if (nw <= 2) ign12++; end
+`else
+                            if (dut.cmd_send_a || dut.cmd_rcv_a) begin ign++; if (nw <= 2) ign12++; end   // an earlier core: no slot
+`endif
+                        end
+                    end
+                end
+            join_none
+            axi_wr(8'h08, 32'h101);              // start now, continuous
+            axi_wr(8'h08, 32'h100);              // stop: waits behind the start
+            axi_rd(8'h08, rd); was_full = rd[1]; was_busy = rd[0];
+            axi_wr(8'h08, 32'h100);              // a third write (stop)
+            polls = 0;
+            do begin axi_rd(8'h08, rd); polls++; end while (rd[0] && polls < 1000);
+            if (rd[0]) $fatal(1, "STREAM_CMD pending: busy stuck");
+            repeat (40) @(posedge axi_clk);
+            disable watch_run; disable watch_ign;
+            axi_rd(8'h74, rd);
+            if (nw != 3) $fatal(1, "STREAM_CMD pending: %0d writes seen, want 3", nw);
+            if (was_full && !was_busy) $fatal(1, "STREAM_CMD pending: [1] full without [0] busy");
+            if (rd - c0 !== 3 - ign) $fatal(1, "STREAM_CMD pending: %0d commands taken, want %0d (3 writes, %0d ignored)",
+                                           rd - c0, 3 - ign, ign);
+            if (ign12 != 0) $fatal(1, "STREAM_CMD pending: the second of two back-to-back writes was ignored");
+            if (!ran) $fatal(1, "STREAM_CMD pending: the start never ran (lost, or after the stop)");
+            if (dut.st_d !== 2'd0) $fatal(1, "STREAM_CMD pending: stream still running after start, stop (order swapped)");
+            $display("STREAM_CMD pending: start then stop both taken, in order (read-back full %0d busy %0d; third write %s)",
+                     was_full, was_busy, ign ? "ignored, slot full" : "taken");
+        end
 
         // SPP coercion for this FMT (and FMT read-back), after the traffic
         axi_rd(8'h78, rd);
