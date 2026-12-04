@@ -19,7 +19,8 @@
 
 ## News
 
-- 🔥 **2026-11-14**: [uhd-rfsoc v1.0](https://github.com/functions-lab/uhd-rfsoc/releases/tag/v1.0) is released, with [prebuilt bitstreams](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases/tag/v1.0) for every supported board.
+- 🔥 **2026-12-04**: [uhd-rfsoc v1.1](https://github.com/functions-lab/uhd-rfsoc/releases/tag/v1.1) adds the ZCU208 and ZCU111 boards and low sample rates support (down to ~1.9 MS/s per channel), with [prebuilt bitstreams](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases/tag/v1.1) for every supported board.
+- **2026-11-14**: [uhd-rfsoc v1.0](https://github.com/functions-lab/uhd-rfsoc/releases/tag/v1.0) is released, with [prebuilt bitstreams](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases/tag/v1.0) for every supported board.
 - **2026-11-13**: the paper, [uhd-rfsoc: Bringing Off-the-Shelf RFSoC Boards to Unmodified UHD Applications](https://arxiv.org/abs/2611.17723), is on arXiv.
 
 ## Architecture
