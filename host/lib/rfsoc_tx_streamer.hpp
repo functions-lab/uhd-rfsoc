@@ -268,6 +268,11 @@ private:
     uint64_t _resume_tsf = 0;
     std::atomic<bool> _broken{false}; //!< TX lcore: underflow/late seen
     uint64_t _realigns = 0, _late_starts = 0, _late_drop_samps = 0;
+    //! TSF of the last late (TIME_ERROR) event: where a late burst really began
+    std::atomic<uint64_t> _late_ev_tsf{0};
+    //! a realigned burst starts no earlier than this (ticks; 0 = no floor):
+    //! the closed burst's queued tail plays as late as that burst started
+    uint64_t _realign_floor = 0;
     //! send one granule of zeros with EOB, outside the residual (which stays)
     void _send_eob_granule(const buffs_type& buffs, std::chrono::steady_clock::time_point deadline);
     std::atomic<bool> _ack_since_eob{true};

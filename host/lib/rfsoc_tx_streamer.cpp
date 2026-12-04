@@ -494,6 +494,7 @@ void tx_streamer_impl::_on_status(const uint8_t* pay, uint32_t len)
             UHD_LOG_FASTPATH("S");
             break;
         case uhd::async_metadata_t::EVENT_CODE_TIME_ERROR:
+            _late_ev_tsf.store(tsf, std::memory_order_relaxed);
             if (_realign)
                 _broken.store(true, std::memory_order_release);
             c->late++;
@@ -931,6 +932,20 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
     if (_realign and _broken.exchange(false, std::memory_order_acq_rel) and _in_burst and _rb_timed
         and not _pending_sob and not md.start_of_burst) {
         const uint64_t next = _rb_tsf + _rb_built * tps_now; // = the residual's first sample
+        // The burst being closed plays its queued tail as late as it started
+        // (its late event's TSF minus its start) -- after an underflow too,
+        // by the time the buffer ran dry. Restarting at `next` would then be
+        // late by the same amount, report late again and restart again, for
+        // as long as the stream runs (measured: a 32 ms send() stall at 2ch
+        // 30.72 MS/s, 416 restarts in 20 s, every one 6.95 ms late). So the
+        // restart begins after that tail: the samples up to it are dropped
+        // as late (below), and the stream is back on its time grid. An
+        // underflow's own delay is not reported; its restart is late once
+        // and the next realign takes the late event's measure.
+        const uint64_t lev = _late_ev_tsf.exchange(0, std::memory_order_relaxed);
+        _realign_floor     = lev > _rb_tsf
+            ? next + (lev - _rb_tsf) + uint64_t(_realign_margin_s * _st->tick_rate.load())
+            : 0;
         _send_eob_granule(buffs, deadline);
         _pending_sob   = true;
         _pending_timed = false;
@@ -967,6 +982,7 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
         _in_burst      = true;
         _pending_sob   = true;
         _pending_timed = false;
+        _realign_floor = 0;
         _ack_since_eob = false;
         _rb_timed      = false;
         _rb_built      = 0;
@@ -988,9 +1004,10 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
         // time). Drop the samples that are already late, start at the first
         // one that is not.
         uint64_t now_t = 0;
-        if (_fpga_now(now_t)) {
-            const uint64_t min_t =
-                now_t + uint64_t(_realign_margin_s * _st->tick_rate.load());
+        const bool have_now = _fpga_now(now_t);
+        if (have_now or _realign_floor) {
+            const uint64_t min_t = std::max<uint64_t>(_realign_floor,
+                have_now ? now_t + uint64_t(_realign_margin_s * _st->tick_rate.load()) : 0);
             if (uint64_t(ticks) < min_t) {
                 uint64_t k     = (min_t - uint64_t(ticks) + tps_now - 1) / tps_now;
                 const size_t res = _residual.empty() ? 0 : _residual[0].size() / _bytes_per_cpu_item;
@@ -1021,6 +1038,7 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
         }
     }
     if (_pending_sob and timed_req and not _pending_timed) {
+        _realign_floor = 0; // this start is decided
         // The FPGA starts a timed burst on the fabric beat containing its TSF
         // (Protocol §6, §9). Start at that beat and prepend the lead as
         // zeros, so the first user sample plays exactly at the requested time.
