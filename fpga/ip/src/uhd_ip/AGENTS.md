@@ -297,7 +297,9 @@ On a ZCU216 and an RFSoC 4x2 (PYNQ 2.7 sets), RX + TX over 100 GbE:
   4..6. No async event, no FPGA late or underflow count; untimed bursts
   found every time. 60 s of continuous CW per chain rate: no phase step
   or underflow (one RX gap in 36 runs, counted by neither the FPGA nor
-  the NIC: as the RX drops of earlier runs, cause still open).
+  the NIC: a host-side false gap, the RX lcore descheduled between its two
+  NIC queues for longer than the 2 ms reorder wait; the host module now
+  waits for a poll of the empty queue, `host/AGENTS.md` `reorder_ms`).
   At every chain rate also: the §5 pattern bit-exact in sc16, sc12 and sc8
   (and fc32 at 1ch), `bench_strict.sh rxtx` 10 s without a lost sample,
   `otw_tx_ota.py` every TX format within its limits of sc16; every

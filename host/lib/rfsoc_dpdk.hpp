@@ -71,6 +71,11 @@ public:
     }
     //! the ring was full when the lcore came to poll the queue
     virtual void note_full() = 0;
+    //! one poll of the queue is complete: rte_eth_rx_burst returned and
+    //! whatever it returned is published (or discarded). The consumer
+    //! counts these to tell a packet that is not there from one the lcore
+    //! has not fetched yet (it can be descheduled between two queues).
+    virtual void note_poll() {}
 };
 
 //! Return the mbufs a zero-copy sink was given (any thread). They came

@@ -1045,6 +1045,7 @@ int rx_main(void* arg)
                     w->discarded += n;
                     any = true;
                 }
+                sink->note_poll();
                 continue;
             }
             const size_t room = sink->reserve(zc ? nullptr : bufs, kRxBurst);
@@ -1059,8 +1060,10 @@ int rx_main(void* arg)
                 continue;
             }
             const uint16_t n = rte_eth_rx_burst(pid, q, mb, uint16_t(room));
-            if (n == 0)
+            if (n == 0) {
+                sink->note_poll();
                 continue;
+            }
             any = true;
             const size_t maxb = sink->slot_bytes();
             size_t k          = 0;
@@ -1083,6 +1086,7 @@ int rx_main(void* arg)
                 }
                 if (k)
                     sink->commit_zc(zm, zp, lens, k);
+                sink->note_poll();
                 w->pkts += n;
                 continue;
             }
@@ -1105,6 +1109,7 @@ int rx_main(void* arg)
             rte_pktmbuf_free_bulk(mb, n);
             if (k)
                 sink->commit(lens, k);
+            sink->note_poll();
             w->pkts += n;
         }
         if (any)

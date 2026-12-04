@@ -100,6 +100,7 @@ private:
         std::vector<uint8_t> mem;
         size_t cap = 0, slot_size = 0;
         alignas(64) std::atomic<uint64_t> wr{0}; // producer: published up to
+        std::atomic<uint64_t> polls{0};          // producer: completed polls of the queue
         alignas(64) std::atomic<uint64_t> rd{0}; // consumer: released up to
         uint64_t cons = 0;                       // consumer: next slot to plan (>= rd)
         std::atomic<uint64_t> pkts{0}, full_waits{0};
@@ -175,8 +176,12 @@ private:
         uint64_t cur_tsf = 0;
         bool cur_sob = false, cur_eob = false;
         // a packet from another port is waited for until reorder_deadline
+        // AND until every port still empty has been polled twice since
+        // (reorder_polls: each port's poll count when the wait began), or
+        // at most until reorder_limit
         bool reorder_armed = false;
-        std::chrono::steady_clock::time_point reorder_deadline;
+        std::chrono::steady_clock::time_point reorder_deadline, reorder_limit;
+        std::vector<uint64_t> reorder_polls;
         // continuity
         bool expected_valid   = false;
         uint64_t expected_tsf = 0;

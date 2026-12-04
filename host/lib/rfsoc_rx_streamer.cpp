@@ -97,6 +97,11 @@ struct rx_streamer_impl::dpdk_sink : public dpdk::rx_sink
     {
         p->full_waits.fetch_add(1, std::memory_order_relaxed);
     }
+    void note_poll() override
+    {
+        // one producer: a plain increment, published after the poll's slots
+        p->polls.store(p->polls.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    }
 };
 
 rx_streamer_impl::rx_streamer_impl(
@@ -445,25 +450,57 @@ rx_streamer_impl::port_rx* rx_streamer_impl::_pick(wire& c, clk::time_point dead
         }
         const auto now = clk::now();
         if (best) {
-            // a lower TSF may still be on its way through another port
+            // A lower TSF may still be on its way through another port. The
+            // FPGA sends in TSF order on one link, but each port is its own NIC
+            // queue and the one RX lcore polls them in turn: descheduled
+            // between two queues (a CPU it shares), it leaves one port's
+            // packets in the NIC for a whole time slice (4 ms measured) while
+            // the other's are here. So a packet is missing only once every
+            // port still empty has been polled since the wait began (two
+            // completed polls: the second started after it), and at least
+            // reorder_ms have passed (the NIC fills its queues in about, not
+            // exactly, wire order); reorder_limit caps the wait should the
+            // lcore stop polling.
             if (not c.reorder_armed) {
                 c.reorder_armed    = true;
-                c.reorder_deadline = now + std::chrono::duration_cast<clk::duration>(
-                                               std::chrono::duration<double>(_reorder_s));
+                const auto win     = std::chrono::duration_cast<clk::duration>(
+                    std::chrono::duration<double>(_reorder_s));
+                c.reorder_deadline = now + win;
+                c.reorder_limit    = now + std::max<clk::duration>(50 * win, std::chrono::milliseconds(100));
+                c.reorder_polls.resize(c.ports.size());
+                for (size_t i = 0; i < c.ports.size(); i++)
+                    c.reorder_polls[i] = c.ports[i]->polls.load(std::memory_order_acquire);
             }
             if (now >= c.reorder_deadline) {
-                c.reorder_armed = false;
-                return best;
+                bool polled = true, arrived = false;
+                for (size_t i = 0; i < c.ports.size(); i++) {
+                    port_rx* p = c.ports[i].get();
+                    // polls first: a completed poll's slots are visible after it
+                    const uint64_t n = p->polls.load(std::memory_order_acquire);
+                    if (not p->empty())
+                        arrived = true;
+                    else if (n < c.reorder_polls[i] + 2)
+                        polled = false;
+                }
+                if (arrived)
+                    continue; // look again
+                if (polled or now >= c.reorder_limit) {
+                    c.reorder_armed = false;
+                    return best;
+                }
             }
         }
         if (not block)
             return nullptr;
-        if (now >= deadline) {
-            if (best)
-                c.reorder_armed = false;
-            return best;
-        }
-        const auto until = c.reorder_armed ? std::min(deadline, c.reorder_deadline) : deadline;
+        // recv()'s own timeout: nothing to deliver yet (a pending reorder wait
+        // stays armed for the next call; delivering best here would report a
+        // gap for a packet that is still coming)
+        if (now >= deadline)
+            return nullptr;
+        auto until = deadline;
+        if (c.reorder_armed)
+            until = std::min(until, now >= c.reorder_deadline ? now + std::chrono::microseconds(20)
+                                                               : c.reorder_deadline);
         _wait(until, [&] {
             size_t ne = 0;
             for (auto& pp : c.ports)
