@@ -114,6 +114,11 @@ Good to know:
   fits need the device argument `otw=sc8` (or `otw=sc12`) and the matching
   `--wirefmt` / `--otw`. Without it they are served at the fastest sc16
   rate.
+- **Python during a TX stream:** do not make calls that hold the
+  interpreter lock for milliseconds while TX samples flow (e.g.
+  `get_time_now()`, issuing stream commands): read the time before the
+  stream starts, and start RX before TX. Measured on a ZCU216: one such
+  ~20 ms call causes a reported underflow.
 
 ## Full rate
 

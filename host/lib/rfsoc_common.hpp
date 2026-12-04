@@ -30,6 +30,8 @@ namespace rfsoc {
 constexpr uint16_t kDiscPort       = 49700; // §2
 constexpr uint16_t kCtrlPort       = 49710; // §3
 constexpr uint16_t kRecvPortBase   = 49810; // §1, host data UDP port base
+constexpr uint16_t kFpgaSrcPort    = 49800; // §1, FPGA data UDP source port
+constexpr uint16_t kStatusSrcPort  = 49801; // §7, udp_player SRC_PORT (TX and TTL status packets)
 constexpr uint16_t kTxPort         = 49900; // §6, FPGA TX sample port
 constexpr uint16_t kAsyncOffset    = 16;    // §7, async_port = port_base + 16
 constexpr uint32_t kRxSidBase      = 0x5A160000u; // §4
@@ -138,6 +140,12 @@ struct dev_state
     std::string data_mac;    // FPGA data MAC (info data_mac=, may be empty)
     //! the DPDK port that carries every sample packet (opened at make())
     std::shared_ptr<dpdk::port> dpdk;
+    //! Protocol §7: the device's async port (device arg async_port=, default
+    //! recv_port + 16): the FPGA's status destination port. With TTL
+    //! subscribed (ttl_subscribed) it is the one async destination of
+    //! the device: a TX streamer must use it.
+    uint16_t async_port = 0;
+    std::atomic<bool> ttl_subscribed{false};
     //! worker threads for recv()/send() conversion (device arg rx_workers;
     //! null = everything in the application thread)
     std::shared_ptr<worker_pool> pool;

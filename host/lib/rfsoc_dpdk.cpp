@@ -131,6 +131,7 @@ std::string fpga_mac(const std::string& override_mac,
 #include <glob.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/prctl.h>
 #include <atomic>
 #include <cstdlib>
 #include <map>
@@ -151,8 +152,12 @@ constexpr unsigned kTxRingSize = 1024; // TX lcore ring (power of two)
 constexpr uint32_t kHoldMark   = 0x5A484F4Cu; // mbuf hash.usr: an untimed burst starts here
 constexpr size_t kMaxPrefill   = 256;         // packets the TX lcore holds at most
 constexpr size_t kGateFifo     = 4096;        // credit-gate FIFO (power of two, > kMaxHostQueuePkts + kTxRingSize)
-constexpr uint16_t kStatusRxd  = 256;  // descriptors of the TX status queue
-constexpr uint16_t kStatusBurst = 16;
+// descriptors of the status queue: the TX status and (TTL revision 2) the TTL
+// status packets. A TTL storm at the default TTL_GAP (1024 cycles of 322 MHz)
+// is 314k packets/s: 4096 cover 13 ms of it while the status thread is
+// descheduled (256 covered 0.8 ms)
+constexpr uint16_t kStatusRxd  = 4096;
+constexpr uint16_t kStatusBurst = uint16_t(status::kBurst);
 
 std::string rte_err(int e)
 {
@@ -231,8 +236,13 @@ std::string mac_str(const rte_ether_addr& a)
     return buf;
 }
 
+class status_impl; // the device-level status queue (start_status)
+
 struct port_state
 {
+    //! the device's status service while it runs (its thread polls the
+    //! status queue unless a TX session took it over); G().m
+    status_impl* status = nullptr;
     bool started      = false;
     uint16_t nq_rx    = 0; // data queues 0..nq_rx-1; queue nq_rx is the TX status queue
     rte_mempool* rx_pool = nullptr;
@@ -468,6 +478,14 @@ void eal_init_once(const uhd::device_addr_t& args,
 
 } // namespace
 
+class port;
+//! port reconfiguration (ensure_started, G().m held): park the status
+//! thread (throws if it does not park), then resume it on queue nq
+void status_park_for_port(status_impl* s);
+void status_resume_after_port(status_impl* s, const port& p, uint16_t nq);
+//! the port could not be restarted: the status queue stays parked (logged)
+void status_port_down(status_impl* s, const std::string& why);
+
 // ---------------------------------------------------------------------------
 // port
 // ---------------------------------------------------------------------------
@@ -512,14 +530,40 @@ public:
         nq             = std::max(nq, min_rxq);
         if (ps.started and ps.nq_rx >= nq)
             return;
-        if (ps.started) {
-            if (ps.rx_active or ps.tx_active)
-                throw uhd::runtime_error("rfsoc: DPDK port " + name + " runs "
-                                         + std::to_string(ps.nq_rx) + " RX queues and " + std::to_string(nq)
-                                         + " are needed while a stream is active; pass nports="
-                                         + std::to_string(nq) + " as a device arg");
-            stop_port(id, ps);
+        if (not ps.started) {
+            start_locked(ps, nq);
+            return;
         }
+        if (ps.rx_active or ps.tx_active)
+            throw uhd::runtime_error("rfsoc: DPDK port " + name + " runs "
+                                     + std::to_string(ps.nq_rx) + " RX queues and " + std::to_string(nq)
+                                     + " are needed while a stream is active; pass nports="
+                                     + std::to_string(nq) + " as a device arg");
+        const uint16_t old_nq = ps.nq_rx;
+        status_impl* s        = ps.status;
+        // the status thread stops polling (the queue is set up again) and
+        // its flow goes with the others; start_locked resumes it on the new
+        // status queue
+        if (s)
+            status_park_for_port(s);
+        stop_port(id, ps);
+        if (not s) {
+            start_locked(ps, nq);
+            return;
+        }
+        // a restart that throws must not leave the status queue parked with
+        // nothing said: the previous configuration resumes it, or the error
+        // says it is not polled (rfsoc_status.hpp, restart_parked)
+        status::restart_parked<uhd::runtime_error>(nq, old_nq,
+            [this, &ps](uint16_t n) { start_locked(ps, n); },
+            [s](const std::string& why) { status_port_down(s, why); });
+    }
+
+private:
+    //! the port stopped (or never started): configure and start it with nq
+    //! RX queues, then resume the status queue on it; G().m held
+    void start_locked(port_state& ps, uint16_t nq)
+    {
         const auto t0 = clk::now();
         rte_flow_error ferr{};
         if (rte_flow_isolate(id, 1, &ferr) != 0)
@@ -600,7 +644,7 @@ public:
         }
         for (uint16_t q = 0; q < nrxq; q++) {
             uint16_t nd = nrx;
-            if (q == nq) { // the status queue: a few 24-byte packets per ms
+            if (q == nq) { // the status queue: FC updates, TX events, TTL status packets
                 nd = kStatusRxd;
                 uint16_t dummy = 0;
                 rte_eth_dev_adjust_nb_rx_tx_desc(id, &nd, &dummy);
@@ -635,6 +679,8 @@ public:
                                      + busy_hint(name));
         ps.started = true;
         ps.nq_rx   = nq;
+        if (ps.status)
+            status_resume_after_port(ps.status, *this, nq);
         // Wait for the link: frames sent before it is up are lost (on the
         // net_tap harness the bridge drops everything until the tap's carrier
         // comes up, ~0.2-0.5 s after the start). The CX-5 netdev's link is
@@ -1230,6 +1276,273 @@ std::unique_ptr<rx_session> start_rx(const port_sptr& p,
 }
 
 // ---------------------------------------------------------------------------
+// The status queue (TX status and TTL status packets): rfsoc_status.hpp's poll round on a
+// DPDK queue, and the device-level status service
+// ---------------------------------------------------------------------------
+namespace {
+
+//! rfsoc_status.hpp's queue on a DPDK RX queue: frames parsed by
+//! parse_frame (our IP, the async port), with their IPv4 / UDP source
+struct dpdk_status_queue
+{
+    uint16_t pid = 0, q = 0, sport = 0;
+    uint32_t ip_be = 0;
+    rte_mbuf* mb[status::kBurst];
+    uint16_t n = 0;
+    size_t burst(status::frame* f, size_t max)
+    {
+        n = rte_eth_rx_burst(pid, q, mb, uint16_t(std::min<size_t>(max, status::kBurst)));
+        for (uint16_t i = 0; i < n; i++) {
+            const uint8_t* pay = nullptr;
+            uint32_t plen      = 0;
+            f[i]               = status::frame{};
+            if (parse_frame(mb[i], ip_be, sport, 1, 0, pay, plen) != FRAME_OK)
+                continue;
+            const uint8_t* d = rte_pktmbuf_mtod(mb[i], const uint8_t*);
+            const auto* ip   = reinterpret_cast<const rte_ipv4_hdr*>(d + 14);
+            f[i].ok          = true;
+            f[i].pay         = pay;
+            f[i].len         = plen;
+            f[i].src_ip_be   = ip->src_addr;
+            f[i].src_port    = uint16_t((pay[-8] << 8) | pay[-7]); // UDP source port
+        }
+        return n;
+    }
+    void done()
+    {
+        if (n)
+            rte_pktmbuf_free_bulk(mb, n);
+        n = 0;
+    }
+};
+
+class status_impl : public status_service, public std::enable_shared_from_this<status_impl>
+{
+public:
+    port_sptr p;
+    uint32_t ip_be = 0;
+    uint16_t sport = 0;
+    std::string host_ip;
+    std::atomic<uint16_t> queue{0};
+    rte_flow* flow = nullptr; // G().m
+    status::queue_owner owner;
+    status::ttl_ring ring;
+    status::poll_counters ctr;
+    status::ttl_consumer* consumer = nullptr;
+    std::atomic<uint64_t> consumed{0}; // TTL packets given to the consumer
+    std::atomic<bool> stop_req{false};
+    bool stopped = false; // G().m
+    std::thread th;
+    double nap_us = 50.0, spin_us = 1000.0;
+    rte_eth_stats st0{};
+
+    explicit status_impl(size_t ring_slots) : ring(ring_slots) {}
+    ~status_impl() override
+    {
+        stop();
+    }
+    uint16_t async_port() const override
+    {
+        return sport;
+    }
+
+    //! G().m held
+    bool install_flow(std::string& why)
+    {
+        flow = make_rx_flow(p->id, ip_be, sport, queue.load(), why);
+        return flow != nullptr;
+    }
+
+    void run()
+    {
+        pthread_setname_np(pthread_self(), "rfsoc_status");
+        // an lcore id: its mbuf frees go through a per-thread mempool cache
+        const bool reg = rte_lcore_id() == LCORE_ID_ANY and rte_thread_register() == 0;
+        // the nap below is nap_us, not nap_us + the default 50 us slack
+        ::prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+        const auto spin = std::chrono::duration<double, std::micro>(spin_us);
+        const auto nap  = std::chrono::duration<double, std::micro>(nap_us);
+        auto last       = clk::now();
+        auto consume    = [this](const status::ttl_slot& sl) {
+            consumer->on_ttl(sl);
+            consumed.fetch_add(1, std::memory_order_relaxed);
+        };
+        while (not stop_req.load(std::memory_order_acquire)) {
+            size_t got = 0;
+            if (owner.thread_round()) {
+                dpdk_status_queue dq;
+                dq.pid   = p->id;
+                dq.q     = queue.load(std::memory_order_acquire);
+                dq.ip_be = ip_be;
+                dq.sport = sport;
+                // the thread is no TX streamer: non-TTL status is counted no_tx
+                got += status::poll_once(dq, &ring, nullptr, ctr);
+            }
+            got += ring.drain(consume);
+            const auto now = clk::now();
+            if (got) {
+                last = now;
+                continue;
+            }
+            if (now - last < spin)
+                rte_pause();
+            else
+                std::this_thread::sleep_for(nap);
+        }
+        owner.thread_exit();
+        while (ring.drain(consume)) // what the TX lcore put in last
+            ;
+        if (reg)
+            rte_thread_unregister();
+    }
+
+    void stop() override
+    {
+        stop_req.store(true, std::memory_order_release);
+        if (th.joinable())
+            th.join();
+        std::lock_guard<std::mutex> l(G().m);
+        if (stopped)
+            return;
+        stopped = true;
+        auto it = G().ports.find(p->id);
+        if (it == G().ports.end())
+            return;
+        port_state& ps = it->second;
+        if (ps.status == this)
+            ps.status = nullptr;
+        if (owner.owner.load() == status::OWNER_TX) {
+            // a TX session still polls the queue for its credit: the rule
+            // stays until it closes (it removes it then, release_tx_closed)
+            ZLOG_INFO("DPDK status queue: the device closes with a TX streamer open; the status "
+                      "rule stays for its credit until it closes");
+            ZLOG_INFO("DPDK status queue closed: " << stats_locked());
+            return;
+        }
+        if (flow and ps.started) {
+            rte_flow_error err{};
+            if (rte_flow_destroy(p->id, flow, &err) != 0)
+                ZLOG_WARN("DPDK: rte_flow_destroy (status queue): " << flow_err(err));
+        }
+        flow = nullptr;
+        // drop what is left in the queue (nobody polls it any more)
+        if (ps.started and owner.owner.load() == status::OWNER_NONE) {
+            rte_mbuf* mb[kStatusBurst];
+            uint16_t k;
+            while ((k = rte_eth_rx_burst(p->id, queue.load(), mb, kStatusBurst)) > 0)
+                rte_pktmbuf_free_bulk(mb, k);
+        }
+        ZLOG_INFO("DPDK status queue closed: " << stats_locked());
+    }
+
+    std::string stats() override
+    {
+        std::lock_guard<std::mutex> l(G().m);
+        return stats_locked();
+    }
+    std::string stats_locked()
+    {
+        rte_eth_stats st{};
+        rte_eth_stats_get(p->id, &st);
+        const uint16_t q = queue.load();
+        auto u = [](uint64_t v) { return std::to_string(v); };
+        static const char* on[] = {"none", "thread", "tx", "port"};
+        const int o = owner.owner.load();
+        std::string r = "poll_pkts=" + u(ctr.pkts.load()) + ";ttl_pkts=" + u(ctr.ttl.load())
+                        + ";ttl_consumed=" + u(consumed.load()) + ";tx_status=" + u(ctr.tx.load())
+                        + ";status_no_tx=" + u(ctr.no_tx.load()) + ";status_bad=" + u(ctr.bad.load())
+                        + ";ring_overflow_pkts=" + u(ring.overflow_pkts.load())
+                        + ";ring_overflow_events=" + u(ring.overflow_events.load())
+                        + ";ring_queued=" + u(ring.size()) + ";handovers=" + u(owner.handovers.load())
+                        + ";handover_failures=" + u(owner.failed_handovers.load())
+                        + ";owner=" + (o >= 0 and o <= 3 ? on[o] : "?") + ";queue=" + u(q)
+                        + ";async_port=" + u(sport);
+        // per-queue counters: the first RTE_ETHDEV_QUEUE_STAT_CNTRS queues
+        if (q < RTE_ETHDEV_QUEUE_STAT_CNTRS)
+            r += ";nic_q_ipackets=" + u(st.q_ipackets[q]) + ";nic_q_errors=" + u(st.q_errors[q]);
+        r += ";nic_imissed=" + u(st.imissed - st0.imissed) + ";nic_rx_nombuf=" + u(st.rx_nombuf - st0.rx_nombuf);
+        return r;
+    }
+};
+
+} // namespace
+
+void status_park_for_port(status_impl* s)
+{
+    if (not s->owner.acquire(status::OWNER_PORT, 1.0))
+        throw uhd::runtime_error("rfsoc: DPDK port reconfiguration: the status thread did not "
+                                 "release the status queue within 1 s");
+    s->flow = nullptr; // stop_port flushes every rule
+}
+
+void status_port_down(status_impl* s, const std::string& why)
+{
+    (void)s;
+    UHD_LOG_ERROR("RFSOC", "DPDK: port reconfiguration failed, the status queue is parked: " << why);
+}
+
+void status_resume_after_port(status_impl* s, const port& p, uint16_t nq)
+{
+    (void)p;
+    s->queue.store(nq, std::memory_order_release);
+    std::string why;
+    if (not s->install_flow(why))
+        ZLOG_WARN("DPDK: the status queue's rule could not be re-installed on queue "
+                  << nq << ": " << why << " -- no TTL status packets until the device is re-made");
+    s->owner.release(status::OWNER_PORT);
+    ZLOG_INFO("DPDK: status queue moved to queue " << nq << " (port reconfigured)");
+}
+
+std::shared_ptr<status_service> start_status(const port_sptr& p,
+    const std::string& host_ip,
+    uint16_t async_port,
+    status::ttl_consumer* consumer,
+    const status_opts& opts)
+{
+    if (not p)
+        throw uhd::runtime_error("rfsoc: DPDK port not open");
+    auto s      = std::make_shared<status_impl>(opts.ring);
+    s->p        = p;
+    s->sport    = async_port;
+    s->host_ip  = host_ip;
+    s->consumer = consumer;
+    s->nap_us   = std::max(0.0, opts.nap_us);
+    s->spin_us  = std::max(0.0, opts.spin_us);
+    in_addr a{};
+    if (inet_pton(AF_INET, host_ip.c_str(), &a) != 1)
+        throw uhd::value_error("rfsoc: bad host data IP " + host_ip);
+    s->ip_be = a.s_addr;
+    {
+        std::lock_guard<std::mutex> l(G().m);
+        port_state& ps = G().ports[p->id];
+        if (ps.status)
+            throw uhd::runtime_error("rfsoc: the DPDK port " + p->name + " already has a status service "
+                                     "(one device per port)");
+        if (ps.tx_active)
+            throw uhd::runtime_error("rfsoc: a TX session owns the status queue of " + p->name);
+        p->ensure_started(p->min_rxq);
+        s->queue = ps.nq_rx; // the queue after the sample queues
+        std::string why;
+        if (not s->install_flow(why))
+            throw uhd::runtime_error("rfsoc: DPDK flow (status queue) " + host_ip + ":"
+                                     + std::to_string(async_port) + " -> queue "
+                                     + std::to_string(s->queue.load()) + ": " + why);
+        rte_eth_stats_get(p->id, &s->st0);
+        ps.status = s.get();
+    }
+    s->th = std::thread([raw = s.get()] { raw->run(); });
+    // the thread takes the queue (NONE -> THREAD) in its first round
+    const auto dl = clk::now() + std::chrono::seconds(1);
+    while (not s->owner.held_by(status::OWNER_THREAD) and clk::now() < dl)
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    ZLOG_INFO("DPDK: status queue " << s->queue.load() << " <- " << host_ip << ":" << async_port
+                                    << " (TX status and TTL status packets), polled by the status thread "
+                                    << "(nap " << s->nap_us << " us after " << s->spin_us
+                                    << " us idle) while no TX streamer runs");
+    return s;
+}
+
+// ---------------------------------------------------------------------------
 // TX
 // ---------------------------------------------------------------------------
 namespace {
@@ -1248,12 +1561,18 @@ public:
     std::atomic<bool> stop{false}, abort{false};
     std::atomic<uint64_t> pkts{0}, stalls{0};
     rte_eth_stats st0{};
-    // TX status (Protocol §7): flow -> status queue, polled by the TX lcore
+    // TX status (Protocol §7): the status queue, polled by the TX lcore --
+    // the device's (svc: taken over from its status thread, TTL packets into
+    // its ring), or with a flow of its own (sflow)
     tx_status_sink* sink = nullptr;
+    std::shared_ptr<status_impl> svc;
+    status::ttl_ring* tring = nullptr; // svc's, or none
     rte_flow* sflow      = nullptr;
     uint16_t squeue = 0, sport = 0;
     uint32_t sip_be = 0;
-    uint64_t status_pkts = 0, status_bad = 0; // TX lcore only
+    status::poll_counters own_ctr;           // without svc
+    status::poll_counters* ctr = &own_ctr;   // svc's counters with it
+    uint64_t ctr_pkts0 = 0, ctr_bad0 = 0, ctr_ttl0 = 0;
     // untimed-burst prefill (tx_endpoint::prefill_pkts), TX lcore only
     std::atomic<size_t> prefill_pkts{0};
     std::atomic<uint64_t> prefill_tsc{0};
@@ -1399,7 +1718,26 @@ public:
                 rte_pktmbuf_free(m);
         if (active) {
             std::lock_guard<std::mutex> l(G().m);
-            if (sflow) {
+            if (svc) {
+                // the lcore has stopped: the queue goes back to the status
+                // thread as it is (no drain: TTL packets in it are the
+                // thread's; FC packets for no TX streamer it counts no_tx)
+                svc->owner.release(status::OWNER_TX);
+                if (svc->stopped) {
+                    // the device closed while this session ran: its rule
+                    // was left for this session's credit; nobody polls now
+                    if (svc->flow) {
+                        rte_flow_error err{};
+                        if (rte_flow_destroy(p->id, svc->flow, &err) != 0)
+                            ZLOG_WARN("DPDK: rte_flow_destroy (status queue): " << flow_err(err));
+                        svc->flow = nullptr;
+                    }
+                    rte_mbuf* mb[kStatusBurst];
+                    uint16_t k;
+                    while ((k = rte_eth_rx_burst(p->id, squeue, mb, kStatusBurst)) > 0)
+                        rte_pktmbuf_free_bulk(mb, k);
+                }
+            } else if (sflow) {
                 rte_flow_error err{};
                 if (rte_flow_destroy(p->id, sflow, &err) != 0)
                     ZLOG_WARN("DPDK: rte_flow_destroy (TX status): " << flow_err(err));
@@ -1411,12 +1749,15 @@ public:
             }
             G().ports[p->id].tx_active = false;
         }
+        const uint64_t status_pkts = ctr->pkts.load() - ctr_pkts0, status_bad = ctr->bad.load() - ctr_bad0;
+        const uint64_t status_ttl  = ctr->ttl.load() - ctr_ttl0;
         rte_eth_stats st{};
         rte_eth_stats_get(p->id, &st);
         ZLOG_INFO("DPDK TX closed: " << pkts.load() << " pkts sent, " << stalls.load()
                                      << " NIC-full retries" << (left ? ", " : "")
                                      << (left ? std::to_string(left) + " dropped at close" : "")
                                      << "; " << status_pkts << " status pkts on queue " << squeue
+                                     << (svc ? " (" + std::to_string(status_ttl) + " TTL, handed back to the status thread)" : "")
                                      << (status_bad ? " (" + std::to_string(status_bad) + " foreign)" : "")
                                      << (warmed ? "; " + std::to_string(warmed) + " warm-up pkts to port 9" : "")
                                      << (prefills ? "; " + std::to_string(prefills) + " untimed-burst prefill(s), "
@@ -1441,7 +1782,12 @@ int tx_main(void* arg)
     auto* s            = static_cast<tx_session_impl*>(arg);
     const uint16_t pid = s->p->id;
     rte_mbuf* mb[kTxBurst];
-    rte_mbuf* rb[kStatusBurst];
+    constexpr uint16_t kNoQueue = 0xFFFF;
+    dpdk_status_queue sq;
+    sq.pid   = pid;
+    sq.q     = s->sink ? s->squeue : kNoQueue;
+    sq.ip_be = s->sip_be;
+    sq.sport = s->sport;
     const uint64_t hz     = rte_get_tsc_hz();
     const uint64_t idle_t = hz / 20;
     uint64_t last_active  = rte_get_tsc_cycles();
@@ -1535,22 +1881,13 @@ int tx_main(void* arg)
     size_t prefill        = 0; // packets the current hold waits for (set when it starts)
     while (true) {
         bool any = false;
-        if (s->sink) {
-            const uint16_t k = rte_eth_rx_burst(pid, s->squeue, rb, kStatusBurst);
-            for (uint16_t i = 0; i < k; i++) {
-                const uint8_t* pay = nullptr;
-                uint32_t plen      = 0;
-                if (parse_frame(rb[i], s->sip_be, s->sport, 1, 0, pay, plen) == FRAME_OK) {
-                    s->sink->on_status(pay, plen);
-                    s->status_pkts++;
-                } else {
-                    s->status_bad++;
-                }
-            }
-            if (k) {
-                rte_pktmbuf_free_bulk(rb, k);
+        // the status queue: TTL status packets into the TTL ring (one memcpy
+        // each, no lock / allocation / syscall), the rest to the streamer.
+        // With the device's queue the lcore owns it from before its launch
+        // to after its stop (queue_owner); the check is a guard
+        if (sq.q != kNoQueue and (not s->svc or s->svc->owner.held_by(status::OWNER_TX))) {
+            if (status::poll_once(sq, s->tring, s->sink, *s->ctr))
                 any = true;
-            }
         }
         // only take from the ring while the gate FIFO has room for a burst
         const unsigned n = (ft - fh) + kTxBurst + kMaxPrefill <= kGateFifo
@@ -1674,7 +2011,29 @@ std::unique_ptr<tx_session> start_tx(const port_sptr& p,
         s->ring = rte_ring_create(rn.c_str(), kTxRingSize, p->sock_id, RING_F_SP_ENQ | RING_F_SC_DEQ);
         if (not s->ring)
             throw uhd::runtime_error("rfsoc: rte_ring_create: " + rte_err(rte_errno));
-        if (status and ep.status_port) {
+        if (status and ep.status_port and ps.status) {
+            // the device's status queue (with TTL subscribed: one async destination
+            // per device, the TTL events use it too)
+            auto svc = ps.status->shared_from_this();
+            if (svc->sport != ep.status_port)
+                throw uhd::value_error("rfsoc: TX async_port " + std::to_string(ep.status_port)
+                                       + " differs from the device's async port "
+                                       + std::to_string(svc->sport)
+                                       + ", which the TTL status packets use (one async destination "
+                                         "per device): drop the stream arg async_port=, or give the "
+                                         "device arg async_port= instead");
+            if (not svc->owner.acquire(status::OWNER_TX, 1.0))
+                throw uhd::runtime_error("rfsoc: the status queue handover to the TX lcore failed: the "
+                                         "status thread did not release it within 1 s (counted in "
+                                         "mb/ttl/stats handover_failures); the TX streamer is not started");
+            s->svc    = svc;
+            s->tring  = &svc->ring;
+            s->ctr    = &svc->ctr;
+            s->squeue = svc->queue.load();
+            s->sport  = svc->sport;
+            s->sip_be = svc->ip_be;
+            s->sink   = status;
+        } else if (status and ep.status_port) {
             s->squeue = ps.nq_rx; // the queue after the sample queues
             s->sport  = ep.status_port;
             s->sip_be = sa.s_addr;
@@ -1686,6 +2045,9 @@ std::unique_ptr<tx_session> start_tx(const port_sptr& p,
                                          + std::to_string(s->squeue) + ": " + why);
             s->sink = status;
         }
+        s->ctr_pkts0 = s->ctr->pkts.load();
+        s->ctr_bad0  = s->ctr->bad.load();
+        s->ctr_ttl0  = s->ctr->ttl.load();
     }
     if (rte_eal_get_lcore_state(p->tx_core) != WAIT)
         throw uhd::runtime_error("rfsoc: DPDK TX lcore " + std::to_string(p->tx_core) + " is busy");
@@ -1701,7 +2063,8 @@ std::unique_ptr<tx_session> start_tx(const port_sptr& p,
                           << p->tx_core
                           << (s->sink ? ", TX status " + ep.src_ip + ":" + std::to_string(s->sport)
                                             + " -> queue " + std::to_string(s->squeue)
-                                            + " (polled by the TX lcore)"
+                                            + (s->svc ? " (the device's: taken over from the status thread)"
+                                                      : " (polled by the TX lcore)")
                                       : std::string()));
     return s;
 }

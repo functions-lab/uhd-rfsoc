@@ -94,8 +94,10 @@ does).
 * **Bifurcated, isolated mlx5.** The port is put in `rte_flow` isolated mode
   before it is configured, so DPDK sees only what its flow rules match:
   IPv4/UDP to `<host ip>:recv_port+k` goes to RX queue k (k < nports), and UDP
-  to the TX status port (`async_port`, default `recv_port+16`, Protocol §7) to
-  one more queue, queue `nports` (the *status queue*, 256 descriptors). ARP,
+  to the status port (`async_port`, default `recv_port+16`, Protocol §7: TX
+  status and TTL status packets) to one more queue, queue `nports` (the
+  *status queue*, 4096 descriptors, exactly one poller at a time: the TX
+  lcore, or on a TTL build the device's status thread). ARP,
   ICMP and everything else stay with the kernel netdev, so the ARP probe and the
   neighbour table work as on a plain NIC. A non-isolated DPDK app (plain
   `dpdk-testpmd`) on the same port would steal *all* traffic from the kernel,
@@ -293,6 +295,8 @@ so a buffer is reused while it is still in L3 -- see both device args.
 | `spp` | `info spp` (2048) | **slots** per RX packet (= samples at N = 1), multiple of 16 and N, limited by `mtu` |
 | `spb_pkts` | auto | packets per application buffer: `get_max_num_samps()` = spb_pkts x spp / N (RX and TX), 1..64. `auto`: about 250 us of samples at the stream's rate, 1..32 packets (32 from ~262 MS/s of 1ch sc16 up, 7 at 61.44 MS/s, 15 at 122.88 MS/s). A fixed 32 was 1.07 ms at 61.44 MS/s: a split-8 gNB reads RX in blocks of `get_max_num_samps()` and runs TX at most 1 ms ahead of the last RX block, so it underflowed ~68 times/s. At N = 1 a packet is 1.6 us at 1.25 GS/s: the Python bindings make ~50k calls/s, so benchmark_rate.py received 7.7 % at 1 packet per call, 28 % at 4, ~100 % at 32. UHD's rx_samples_to_udp sends each such buffer as one datagram: give it `spb_pkts=` so spb_pkts x spp / N x 8 bytes (fc32) stays under 65507 (3 at N = 1, 7 at N = 2, 15 at N = 4). At N > 1 one packet holds only spp / N samples per channel, so UHD apps that size their buffers by `get_max_num_samps()` would otherwise call `recv()`/`send()` for every fraction of a microsecond |
 | `pps_emulation` | 1 | there is no PPS input (sensor `pps_present` = false). 1: `set_time_next_pps(t)` makes the device time read t at its next whole second (a timed `set_time`, Protocol §3c) and returns at once, `get_time_last_pps()` is the last whole second, and time source `external` is accepted as the emulated PPS (it stays `internal`). 0: those calls throw `no PPS input` |
+| `ttl_status_nap_us` | 50 | the status thread's nap between polls of the status queue after `ttl_status_spin_us` without a packet (TTL builds; the latency of `host_ns` and of an event while no TX streamer runs: below) |
+| `ttl_status_spin_us` | 1000 | ... how long it polls without a nap after a packet (events at >= 1 kHz keep it polling: a whole core; 0 = nap after every empty poll) |
 | `num_recv_frames` | 4096 | packet slots per RX ring (one ring per port, 8.3 KB each) between the lcores and `recv()` |
 | `rx_zero_copy` | 1 | RX ring slots point into the lcores' mbufs (the port's pool gets `num_recv_frames` more mbufs per queue); 0 = the lcore copies each payload into the ring |
 | `rx_overflow_hyst` | 1 | after an overflow, discard until the rings drain to `rx_overflow_resume`; 0 = no discard phase |
@@ -301,7 +305,7 @@ so a buffer is reused while it is still in L3 -- see both device args.
 | `pattern` | 0 | `1` = ask the FPGA for the section-5 test pattern instead of ADC samples |
 | `tx_spp` | 2048 | slots per TX packet (multiple of 16 and N, <= 2048) |
 | `tx_port` | 49900 | FPGA TX port |
-| `async_port` | `recv_port+16` | TX status port (§7): steered into the DPDK status queue, read by the TX lcore |
+| `async_port` | `recv_port+16` | the status port (§7): steered into the DPDK status queue, read by the TX lcore (and on a TTL build by the status thread). A device arg on a TTL build: the TTL status packets use it, from `make()` on, and a TX stream with another `async_port=` (stream arg) is refused while TTL is subscribed -- one async destination per device |
 | `tx_spin_us`, `tx_yield_us` | 20, 2000 | credit wait in `send()`: spin (`pause`) this long, then `sched_yield` until `tx_yield_us`, then 20 us naps |
 | `tx_max_pkts` | 2040 | TX packets allowed in flight (FPGA packet slots, §6) |
 | `tx_host_queue_us` | 20000 | host queue beyond the FPGA's credit: `send()` may queue this much play-out (at most 2048 packets) more than the FPGA buffer holds; the TX lcore's credit gate releases it as the FPGA frees room ([Data plane](#data-plane-dpdk)), so an application that runs ahead is not held in `send()` while the FPGA is full. 0 = `send()` waits for FPGA credit itself |
@@ -655,6 +659,222 @@ caller converts alone instead of waiting.
   the streamer refuses (no built-in MAC). `data_mac=` overrides both, and
   `tx_arp_prime=0` skips the probe.
 
+### TTL event inputs
+
+On a build with TTL inputs (`info ttl=N` and `ttl_carrier=status`, TTL
+revision 2; the ZCU216's 8 PMOD0 pins on an image with timed TTL outputs -- eight TTL inputs,
+all alike -- or 8 PMOD1 pins on an older one: `info ttl_pins=pmod0|pmod1`, a
+daemon without the key and a ZCU216 with inputs: pmod1,
+`ttl::input_pins()`) the module, at `make()`, first starts
+its status service, then sends `ttl_subscribe status <ip> <mac> <async_port>`
+(the host data endpoint and `async_port`): from then on the FPGA sends every
+TTL event in a TTL status packet (udp_player's ttl_status_tx.v; parsed by lib/rfsoc_ttl.hpp) to the status port, whatever the
+streams do. A daemon of an older TTL revision (`info ttl=N` without
+`ttl_carrier=`) is used without TTL (a warning: the nodes are not created).
+
+The status service (`lib/rfsoc_dpdk.cpp` `start_status`, the poll logic in
+`lib/rfsoc_status.hpp`): one rte_flow rule steering UDP to `<host data
+ip>:<async_port>` into the status queue, installed before the subscribe and
+kept until the device closes, and one thread (`rfsoc_status`, an EAL-
+registered thread placed like the application's) that
+
+* polls the status queue while no TX streamer runs (after a packet without
+  a nap for `ttl_status_spin_us`, then naps `ttl_status_nap_us` between
+  polls); a TX streamer's lcore takes the queue over when it starts (the
+  thread parks first: `queue_owner`, exactly one poller at any time; a
+  handover not done within 1 s is an error and the streamer is not started,
+  `handover_failures`) and hands it back when it closes, with nothing
+  drained (TTL packets in the queue stay for the thread; FC updates for a
+  closed streamer are counted `status_no_tx`). A port reconfiguration (an
+  RX streamer needing more queues) parks it too and moves the rule to the
+  new status queue; a restart that fails starts the previous configuration
+  again, which resumes the queue, and the error says so; if that fails
+  too, the error (and an ERROR log line) says that no status packets are
+  received until a later stream start brings the port up
+  (`status::restart_parked`);
+* sorts every packet by its §7 words 0, 1 and 4 (`classify`): a TTL status
+  packet goes into a ring (4096 packets, one memcpy, no lock or system call
+  on the TX lcore; a full ring drops the packet and counts it and its
+  events: `ring_overflow_pkts` / `_events`), any other §7 packet to the TX
+  streamer;
+* consumes the ring: keeps only packets from the FPGA data IP, port 49801,
+  that parse as TTL status packets of this build's N (`lib/rfsoc_ttl.hpp`;
+  others are counted as `foreign`), updates the loss accounting (a
+  duplicated packet is dropped there) and queues the events (at most 2^20;
+  beyond, the oldest go and `queue_overflow` counts them).
+
+`host_ns` is a SOFTWARE stamp: CLOCK_REALTIME (vDSO, no system call) read
+once when a poll of the status queue returned packets, shared by every
+packet of that poll -- not when the NIC received it. Its lag behind the
+NIC's DMA depends on who polls:
+
+| state | poller | `host_ns` after the packet landed |
+|---|---|---|
+| TX streamer running | its TX lcore (busy polling) | ~1-5 us (the lcore's loop) |
+| no TX streamer, a packet within the last `ttl_status_spin_us` | the status thread, polling without a nap | ~1-10 us (+ scheduling: the thread is not isolated) |
+| no TX streamer, idle before the packet | the status thread, napping | up to `ttl_status_nap_us` + the timer's slack (~50-110 us at the default) |
+
+(estimates from the loop structure, to be measured on a board with
+`ttl_check.py`'s `gen` spacing jitter and `wakeup`.) A burst of packets
+shares one stamp; for the edge's own time use the event ticks, not
+`host_ns`. A read of `events` takes at most 65536 events out under the
+queue's lock and formats them after it, so the status thread is never held
+off. The destructor sends `ttl_subscribe off`, then stops the service; the
+daemon also turns TTL_SEND off and disables every input when the claim
+ends. Events before the subscribe are discarded by the FPGA and counted
+there (`fpga_status` `discarded`, and `stats`
+`fpga_discarded_at_subscribe`): they are not lost in transit, and the
+accounting starts at the first event received.
+
+**Evidence chain** (no tcpdump: the port's queues are DPDK's): every count
+from the FPGA to the application, all in the tree --
+`fpga_status` (the daemon's `get_ttl`): `ttl_pkts` (TTL status packets the
+player sent), `discarded`, `events`, `drops`, `status_pkts` (TX status;
+cleared at every TX stream setup, never differenced across one); `stats`:
+`nic_q_ipackets` / `nic_q_errors` (the status queue's NIC counters),
+`nic_imissed` / `nic_rx_nombuf` (the port's, since `make()`), `poll_pkts`,
+`ttl_pkts` (into the ring), `ring_overflow_pkts`, `ttl_consumed`, `tx_status`,
+`status_no_tx`, `status_bad`, `handovers`, `handover_failures`, `owner`
+(`thread` / `tx` / `port` / `none`), `queue`, `async_port`, then the
+tracker's `frames`, `duplicates`, `foreign`, `frames_lost`, `events`,
+`missed`. Across a quiet interval: FPGA `ttl_pkts` = poller `ttl_pkts` +
+`ring_overflow_pkts` = `ttl_consumed` = `frames` + `duplicates` + `foreign`;
+the first link that differs says where packets went (`tools/ttl_check.py`
+judges it after every check). `UHD_RFSOC_TTL_DUMP=<file>` (environment, read
+at `make()`): every TTL status packet the status thread takes from the ring
+is appended to `<file>`, as received: per packet a 24-byte header (u32
+`0x31445454`, u32 flags: bit 0 = rejected as foreign, i64 `host_ns`, u32
+IPv4 source in network order, u16 UDP source port, u16 payload bytes) and
+the UDP payload; `stats` `dumped` counts them (`ttl_check.py --raw-dump`
+decodes it).
+
+Why the property tree: UHD has no API for timestamped trigger inputs, and
+this module already puts its non-USRP features there (the beamformers):
+nodes reach both C++ and the Python bindings (bool / int / double / string),
+need no header from this module, and a read can block. The GPIO API is
+pin-level only (no timestamps, no event queue) and stays unimplemented.
+
+| node under `/mboards/0/ttl/` | type | meaning |
+|---|---|---|
+| `num_inputs` | int (RO) | N |
+| `pins` | string (RO) | the inputs' connector, input i = `<pins>_i`: `pmod0` (ZCU216) or `pmod1` (older images) |
+| `rise`, `fall` | int | edge selection masks, bit i = input i (both = both edges; 0 = off: the reset state) -> `set_ttl` |
+| `test_mask`, `test_half_beats` | int | the FPGA's test square wave on those inputs, toggling every half beats -> `set_ttl_test` |
+| `gap` | int | the TTL status packets' rate limit (CMAC cycles per packet credit, 640..65535) -> `set_ttl_gap` |
+| `levels` | int (RO) | current input levels (FPGA, after the synchroniser) |
+| `counts` | string (RO) | "c0,c1,..": the FPGA's per-input edge counters (selected edges, dropped ones included) |
+| `active` | int (RO) | the active inputs (bit i = input i, `pins`): those whose count the daemon saw move within the last 2 s (any `get_ttl` read compares with the one before) -- with their edges enabled (`rise` / `fall`; 255 = every input); -1: a daemon without it. `lib/rfsoc_ttl.hpp` `active_inputs_line(active, n, edge_age_ms, pins)` makes the one-line "active inputs: PMOD0_0, ..." (pins default pmod1) |
+| `edge_age_ms` | string (RO) | per input, ms since the daemon last saw its count move (`-`: never) |
+| `fpga_status` | string (RO) | the daemon's `get_ttl` reply |
+| `wait_timeout` | double | seconds a read of `events` waits for the first event when none is queued (0: no wait) |
+| `events` | string (RO) | the queued events (at most 65536 per read), oldest first, removed from the queue: `ticks,index,edges,levels,host_ns,session,gen,holds` records separated by `;` ("" if none). ticks = device time of the edge's beat in the time base of (session, gen) -- seconds = ticks / that base's tick rate (`time_bases`; the master clock rate only while no rate change happened since); host_ns = the host's poll time (CLOCK_REALTIME when the poll of the status queue that got the event's packet returned: a software stamp, not the NIC's; its lag per state is in the table above -- ~1-5 us with a TX streamer, up to ~50-110 us from idle); session = the FPGA load; gen = the time base generation; holds = the TTL holds begun (a change between two events: the inputs were not watched for part of the interval) |
+| `time_bases` | string (RO) | the daemon's time base table (`get_ttl time_bases`): `session:gen:tick_rate:cause:ticks,...` (ticks `-` = none loaded); a generation an event carries that is not listed yet: read it again, at most `time_base_table::kMaxRereads` (3) times -- then it is unresolvable (the table keeps a session's last 64 generations): report its events as such, never guess a rate (`lib/rfsoc_ttl.hpp` `time_base_table`: `merge`, `miss`, `unresolvable`) |
+| `hold_log` | string (RO) | the daemon's TTL holds (around each converter-clock change): `session:holds:gen:ticks:gen:ticks:check,...` = an outer bracket: the hold began after the first (time, generation) and ended before the second (each within ~1 ms); check = the daemon's release check, `ok` or `bad/<what changed>` (the held state changed during the clock change: stamps and counts across it cannot be trusted) |
+| `stats` | string (RO) | exact for the events up to the last one received: `frames` (TTL status packets), `events` received; `missed` (index gaps) = `fpga_drops` (the FPGA's event FIFO was full: the events' drops fields) + `lost_at_reset` (gaps across an epoch change: a CMAC link reset or a PL reset emptied the FIFO; a retune does not, the daemon holds the inputs instead) + `lost_in_transit` (the rest: UDP); `frames_lost` (sequence gaps), `duplicates` (ignored), `link_resets` (the frame sequence started over), `restarts` (a new session: the FPGA was loaded again; counts start over, nothing is a loss), `time_base_changes` (a different generation between two received events: a time load), `holds` (hold count changes between two received events: intervals with the inputs not watched, whose edges no count includes), `queue_overflow`, `queued`, `edges_missed=c0,..` (per input, from the count bytes), `foreign`, `fpga_discarded_at_subscribe` / `fpga_ttl_pkts_at_subscribe` / `fpga_ttl_epoch_at_subscribe` (the FPGA's counters when the subscribe was answered, and their epoch: get_ttl `epoch`, the player's CMAC-side resets -- the counters restart at 0 when it moves; 0 = an image without the epoch counter), `dumped`, `dst`, then the poller, ring, handover and NIC counters of the evidence chain (above) |
+
+```python
+tree = usrp.get_tree()
+T = "/mboards/0/ttl/"
+tree.access_int(T + "rise").set(0x03)                         # rising edges on inputs 0, 1
+tree.access_double(T + "wait_timeout").set(0.5)               # block up to 0.5 s
+bases = {}
+for rec in filter(None, tree.access_str(T + "events").get().split(";")):
+    ticks, idx, edges, levels, host_ns, session, gen, holds = map(int, rec.split(","))
+    if (session, gen) not in bases:                           # a new time base: ask the daemon
+        for e in tree.access_str(T + "time_bases").get().split(","):
+            s_, g_, rate, cause, loaded = e.split(":")
+            bases[(int(s_), int(g_))] = float(rate)
+    seconds = ticks / bases[(session, gen)]                   # device time, across rate changes
+```
+
+Across a rate change the event ticks jump (the tick rate changes and the
+daemon loads the same instant in the new rate), so `ticks / master clock
+rate` is wrong for events of an earlier generation; ticks / the rate of the
+event's own (session, gen) is right, to the ~1 ms the daemon's carry-over
+gets. Hardware test C6 (1250 -> 625 -> 1250 MS/s, 1 kHz):
+without the generation the ticks jumped back by 504,223,614,548; with it,
+`tools/rfsoc_ttl_check` rebuilds that run's timeline monotonic, 1 ms apart
+within each base, the two holds as the gaps.
+
+Latency: the FPGA sends a lone event within ~0.1-0.2 us of the edge (idle
+link) and at most one sample frame later while RX streams;
+the host side is the status queue's poller (above), the status thread, then
+the reader blocked in `events`. `tools/ttl_check.py` measures the spacing and
+the arrival jitter on a board.
+
+Measured on a board run of TTL revision 1 (ZCU216, the host a DGX
+Spark with its bifurcated mlx5 100G port; the events then came as event
+frames through the kernel's UDP path, which revision 2 no longer uses --
+history, not this path's numbers):
+
+* At 100 kHz the events reached the application in batches of ~64: the
+  NIC's interrupt moderation (`ethtool -c`: rx-usecs 8, adaptive) delivers
+  several frames per interrupt, so the kernel stamps come in clumps.
+* A blocking read of `events` returned a lone event p50 0.34 ms and p99
+  0.82 ms after its kernel receive stamp (the `rfsoc_ttl` thread's wake-up,
+  then the reader's).
+* Kernel-stamp spread at 1 kHz: idle p99 ~0.5 ms; while RX streamed p50
+  ~20 us, p99 ~0.2 ms.
+
+### Timed TTL outputs
+
+On a build with outputs (`info ttl_out=N`; ZCU216: output j =
+PMOD1_j) the module creates `/mboards/0/ttl_out/` at `make()` -- with or
+without the TTL inputs' status service (the outputs need none). Every node
+is one daemon command (`lib/rfsoc_ttl.hpp` `ttl::out`: the command
+builders and reply parsers, checked by `tools/rfsoc_ttl_check`); a daemon
+ERR is a `uhd::runtime_error`. Times are device ticks (`get_time_now()`'s,
+the TTL input stamps'): an event executes in the beat containing T, the
+pin changes `latency_ticks` (d_out_beats x beat) later; one queue of 512
+for all outputs, T non-decreasing and below 2^63; a batch is queued whole
+or not at all (on a failure the daemon flushes the queue and says so). One
+beat holds one event: changes for the same instant (two outputs switched
+together) go in ONE `at` value -- the daemon merges them into one event,
+both take effect; written as two `at` sets, the second is refused (ERR:
+the first is already queued). Two changes of ONE output must be at least
+`min_pin_ticks` apart (`status`; 20 ns, provisional until measured: the
+pads and the level shifter do not pass narrower pulses); tools read it and
+never go below it. At the claim's end the daemon flushes, drives 0 and
+releases the pins (high-Z), unless it runs with `--keep-ttl-out`.
+
+Before driving a pin (the pin rule, `host/tools/ttl_pin_safety.py`): OE 0, the pin read back
+(`pins_read`) with OE 0 for at least 3 s -- an undriven ZCU216 PMOD1 pin
+reads steady high; one low or changing is driven from outside and is never
+enabled -- its level set before its OE, one pin at a time, and OE 0 on
+exit (a `finally`, Ctrl-C and SIGTERM included). `tools/ttl_pin_safety.py`
+does it for the tools. The daemon refuses `enable` for a newly driven pin
+that reads low or changes within its own 50 ms check (`ttl_out_enable
+<mask> force` on the control port overrides it; the tree node never
+forces).
+
+| node under `/mboards/0/ttl_out/` | type | meaning |
+|---|---|---|
+| `num_outputs`, `pins` | int, string (RO) | N; `pmod1` |
+| `enable` | int | output enable, bit j = PMOD1_j driven (0: high-Z) -> `ttl_out_enable` (refused for a pin driven from outside: above) |
+| `levels`, `pins_read` | int (RO) | the levels driven; the pads read back |
+| `set` | string (WO) | "mask value": now, untimed -> `set_ttl_out`; reads back the levels |
+| `at` | string (WO) | "ticks,mask,value ticks,mask,value ..." (one event: `ttl_out_at`, more: one atomic `ttl_out_seq`); reads back the reply "[n=k ]queued=q free=f" |
+| `pulse` | string (WO) | "ticks mask width" -> `ttl_out_pulse` |
+| `flush` | int (WO) | any value: discard every queued event -> `ttl_out_flush` |
+| `mode` | string | `drop` (a late event is counted, not executed) or `apply_late` -> `set_ttl_out_mode` |
+| `queued`, `free`, `latency_ticks` | int (RO) | from `get_ttl_out` |
+| `status` | string (RO) | the daemon's `get_ttl_out` reply |
+
+```python
+O = "/mboards/0/ttl_out/"
+# PMOD1_0 read back high with OE 0 for 3 s first (pins_read bit 0): nothing else drives it
+tree.access_str(O + "set").set("1 0")                         # its level before its OE
+tree.access_int(O + "enable").set(0x01)                       # drive PMOD1_0
+t = usrp.get_time_now().to_ticks(usrp.get_master_clock_rate()) + 1_000_000
+tree.access_str(O + "at").set(f"{t},1,1 {t + 400},1,0")       # a pulse, one atomic batch
+```
+
+`tools/ttl_out_check.py` exercises the commands through the control port
+(nothing wired), `tools/ttl_loop_check.py` loops PMOD1 into PMOD0 with
+jumpers (the map: an input's edges must follow the output's toggles; the
+latency C, the narrowest pulse from the daemon's floor up, the host's
+reaction time by an adaptive ladder); both follow the pin rule above.
+
 ### TX and RX beamformers (Protocol §11)
 
 On an N >= 2 build the module adds, for each beamformer the loaded build has
@@ -774,6 +994,14 @@ verifies every byte independent of the ADC input and its clock.
 * Every process that opens the device needs root (DPDK); one process at a time
   can own the 100G port's DPDK queues, and the device is claimed per session anyway.
 * No PPS: emulated (see Time above); no multi-board sync.
+* TTL: no gated counter, no start-on-trigger; one-beat resolution; one async destination per device
+  (`async_port` is the device's, a TX stream cannot pick another while TTL is
+  subscribed); `host_ns` is a poll stamp, not a NIC timestamp; the status
+  thread naps when idle (~1-3 % of a core, an estimate), but after every
+  packet it polls without a nap for `ttl_status_spin_us` (1 ms): with events
+  at 1 kHz or more it never naps and takes a whole core. Lower
+  `ttl_status_spin_us` (or 0) if that core is needed; `host_ns` then lags
+  by up to a nap (table above).
 * Timed tuning and gain are software-timed in the daemon (~1 ms), not
   sample-synchronous. After a tune the NCO phases restart together per tile
   (Protocol §3d); across tiles (N = 8, 16) the phase offset is not

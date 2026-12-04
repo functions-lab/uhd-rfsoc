@@ -23,10 +23,16 @@
 #             the reference SMA on an RFSoC 4x2); the LMK04828 falls back to
 #             the board's own oscillator by itself when there is no
 #             reference. internal: the board's oscillator only.
+#   keep_ttl_out  ZCU216 TTL builds: 1 = the timed TTL outputs on
+#             PMOD1 keep their levels and OE (output enable) at claim end, a
+#             new claim and daemon exit; 0 (default): levels 0, OE 0, every
+#             PMOD1 pin high-Z. Queued events are flushed either way.
 #
-# Command-line --data-ip / --data-mac / --name / --clock-source override these.
+# Command-line --data-ip / --data-mac / --name / --clock-source /
+# --keep-ttl-out override these.
 
 data_ip  = <fpga-data-ip>
 # data_mac = <fpga-data-mac>
 # name     = <device-name>
 # clock_source = internal
+# keep_ttl_out = 0

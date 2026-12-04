@@ -31,7 +31,9 @@ DISC_PREFIX = "UHD-RFSOC-DISC"
 # the probe of hosts from before the rename: answered as they expect
 # (type=rfsoc), so an updated board is still found by them
 LEGACY_DISC = {"ZCU216-DISC?": ("ZCU216-DISC", "zcu216")}
-MAX_LINE = 4096
+# one request line, bytes: a whole TTL output queue in one ttl_out_seq (ttl_out.py:
+# 512 events of up to "<20-digit ticks>,255,255 " = 15 KB) fits
+MAX_LINE = 32768
 MTU = 9000
 MAX_NPORTS = 64
 
@@ -170,6 +172,20 @@ class ControlCore:
             "get_tx_antennas": (lambda s, a: self._ants(a, "tx"), True),
             "set_time": (self._set_time, True),
             "get_time": (self._get_time, True),
+            "ttl_subscribe": (self._ttl_subscribe, True),
+            "set_ttl": (self._set_ttl, True),
+            "set_ttl_test": (self._set_ttl_test, True),
+            "set_ttl_gap": (self._set_ttl_gap, True),
+            "get_ttl": (self._get_ttl, True),
+            # timed TTL outputs (get_ttl_out: read only, no claim)
+            "ttl_out_enable": (self._ttl_out_enable, True),
+            "set_ttl_out": (self._set_ttl_out, True),
+            "ttl_out_at": (self._ttl_out_at, True),
+            "ttl_out_seq": (self._ttl_out_seq, True),
+            "ttl_out_pulse": (self._ttl_out_pulse, True),
+            "ttl_out_flush": (self._ttl_out_flush, True),
+            "set_ttl_out_mode": (self._set_ttl_out_mode, True),
+            "get_ttl_out": (self._get_ttl_out, False),
             "stream_setup": (self._stream_setup, True),
             "stream_cmd": (self._stream_cmd, True),
             "stream_setup_tx": (self._stream_setup_tx, True),
@@ -250,6 +266,15 @@ class ControlCore:
             self.be.bf_reset()      # the next client starts from plain N-ch TX / RX
         except Exception:
             log.exception("resetting the beamformers on release")
+        try:
+            self.be.ttl_reset()     # inputs disabled, TTL_SEND off: nothing sent
+        except Exception:
+            log.exception("resetting the TTL inputs on release")
+        try:
+            self.be.ttl_out_release("claim released")   # flush, levels 0, OE 0 (high-Z)
+        except Exception:
+            log.exception("resetting the TTL outputs on release")
+        self.be.note_tx_destination(None)
         self.owner = None
         self._rx_setup = self._tx_setup = False
         self._rx_otw = self._tx_otw = self._otw_pref = "sc16"
@@ -323,7 +348,17 @@ class ControlCore:
               ("rx_otw_formats", ",".join(self.otw_formats("rx"))),
               ("tx_otw_formats", ",".join(self.otw_formats("tx"))),
               ("bf", 1 if self.be.has_bf else 0),
-              ("rbf", 1 if self.be.has_rbf else 0)]
+              ("rbf", 1 if self.be.has_rbf else 0),
+              # TTL event inputs of the loaded bitstream (0: none), and how
+              # their events travel: in TTL status packets (udp_player's
+              # status sender, TTL revision 2; a revision-1 daemon has no
+              # such key)
+              ("ttl", self.be.ttl_n),
+              ("ttl_carrier", "status" if self.be.ttl_n else "none"),
+              # where the inputs are (pmod0: a ZCU216 TTL build; none), and
+              # the timed TTL outputs (0: none, get_ttl_out note= says why)
+              ("ttl_pins", self.be.ttl_pins),
+              ("ttl_out", self.be.ttl_out_n)]
         return "OK " + self._kv(f)
 
     # -- OTW formats (§10) --------------------------------------------------------
@@ -408,6 +443,13 @@ class ControlCore:
     def _claim(self, s, a):
         if self.owner is not None and self.owner is not s:
             raise ProtocolError("claimed")
+        if self.owner is None:
+            # a new session starts from the safe state (a release did
+            # it already, unless the daemon's keep_ttl_out kept levels / OE)
+            try:
+                self.be.ttl_out_release("new session")
+            except Exception:
+                log.exception("resetting the TTL outputs at claim")
         self.owner = s
         return "OK"
 
@@ -627,6 +669,168 @@ class ControlCore:
             self.be.set_time(t)
         return "OK"
 
+    # -- TTL event inputs ------------------------------------------------
+    def _ttl_subscribe(self, s, a):
+        """ttl_subscribe status <host_ip> <host_mac> <async_port> | off: the
+        FPGA sends the TTL events in TTL status packets over the 100G link
+        to that status destination (the host's data port; the TX stream's
+        async destination too: one per claim), or stops sending them (queued
+        events are then discarded and counted)."""
+        usage = "ttl_subscribe status <host_ip> <host_mac> <async_port> | off"
+        if a == ["off"]:
+            self.be.ttl_unsubscribe()
+            return "OK"
+        if len(a) == 3:
+            # the revision-1 form (event frames to their own port): a host
+            # from before TTL status packets; refused so it runs without TTL
+            self.be._ttl_need()                  # (no inputs: say that instead)
+            raise ProtocolError(
+                "ttl_subscribe <ip> <mac> <port> is the TTL revision-1 form (event frames to "
+                "their own port); this daemon sends TTL events in status packets "
+                "(info ttl_carrier=status): ttl_subscribe status <ip> <mac> <async_port> -- "
+                "update the host module")
+        if len(a) != 4 or a[0] != "status":
+            raise ProtocolError(f"usage: {usage}")
+        ip, mac, port = _ipv4(a[1]), _mac(a[2]), _port(a[3], "async_port")
+        self.be.ttl_subscribe(ip, mac, port)
+        return "OK status %s %s %d" % (ip, mac, port)
+
+    def _set_ttl(self, s, a):
+        """set_ttl <rise_mask> <fall_mask> -> OK <rise> <fall>: the edges each
+        input timestamps (bit i = input i; both bits = both edges; 0 = off)."""
+        self._nargs(a, 2, "set_ttl <rise_mask> <fall_mask>")
+        c = self.be.ttl_configure(rise=_int(a[0], "rise_mask", 0), fall=_int(a[1], "fall_mask", 0))
+        return "OK %d %d" % (c["rise"], c["fall"])
+
+    def _set_ttl_test(self, s, a):
+        """set_ttl_test <mask> <half_beats> -> OK <mask> <half_beats> <half_ticks>:
+        inputs in <mask> are driven by the FPGA's square wave, toggling every
+        <half_beats> beats, instead of their pins (0 = off)."""
+        self._nargs(a, 2, "set_ttl_test <mask> <half_beats>")
+        c = self.be.ttl_configure(test=_int(a[0], "mask", 0), test_half=_int(a[1], "half_beats", 1))
+        return "OK %d %d %d" % (c["test"], c["test_half"],
+                                c["test_half"] * self.be.beat_slots * self.be.ticks_per_slot)
+
+    def _set_ttl_gap(self, s, a):
+        """set_ttl_gap <cycles> -> OK <cycles>: the TTL status packet rate
+        limit (one packet credit per <cycles> of the 322 MHz CMAC clock, 4
+        banked; 8..65535: below 8 is refused, the hardware floor)."""
+        self._nargs(a, 1, "set_ttl_gap <cycles>")
+        return "OK %d" % self.be.ttl_configure(gap=_int(a[0], "cycles", 0, 65535))["gap"]
+
+    def _get_ttl(self, s, a):
+        """get_ttl -> OK key=value;...: configuration, levels, counters."""
+        self._nargs(a, 0, "get_ttl")
+        st = self.be.ttl_status()
+        d = st["dst"]
+        f = [("n", st["n"]), ("rise", st["rise"]), ("fall", st["fall"]), ("test", st["test"]),
+             ("test_half", st["test_half"]), ("gap", st["gap"]), ("levels", st["levels"]),
+             ("events", st["events"]), ("drops", st["drops"]),
+             # the evidence chain's FPGA end: TTL status packets sent,
+             # records discarded while not subscribed, other status packets
+             ("send", st.get("send", 0)), ("ttl_pkts", st.get("ttl_pkts", 0)),
+             ("discarded", st.get("discarded", 0)), ("status_pkts", st.get("status_pkts", 0)),
+             # H1: udp_player's tx_clk resets so far (TTL_EPOCH): ttl_pkts and
+             # discarded restart at 0 at each, so two readings compare only
+             # with the same epoch (0 on an image without the epoch counter: unknown)
+             ("epoch", st.get("epoch", 0)),
+             ("counts", ",".join(str(c) for c in st["counts"])),
+             # the inputs whose count a read saw move within the last
+             # active_ms (mask), and per input ms since one last did
+             ("active", st.get("active", 0)), ("active_ms", st.get("active_ms", 0)),
+             ("edge_age_ms", ",".join("-" if a is None else str(a)
+                                      for a in st.get("edge_age_ms", [None] * len(st["counts"])))),
+             ("per_frame", st["per_frame"]), ("depth", st["depth"]),
+             ("beat_ticks", st["beat_ticks"]), ("session", st.get("session", 0)),
+             ("tbgen", st.get("tbgen", 0)), ("hold", st.get("hold", 0) & 1),
+             ("holds", (st.get("hold", 0) >> 8) & 0xFF),
+             ("time_bases", ",".join("%d:%d:%.17g:%s:%s" % (ss, g, r, c, "-" if t is None else t)
+                                     for ss, g, r, c, t in st.get("time_bases", ()))),
+             ("hold_log", ",".join("%d:%d:%d:%d:%d:%d:%s" % h for h in st.get("hold_log", ()))),
+             ("retune_rates", ",".join(fmt_float(r) for r in self.be.retune_rates())),
+             ("dst", "off" if d is None else "%s/%s/%d" % d),
+             # where the inputs are (input i = PMOD0_i)
+             ("ttl_pins", self.be.ttl_pins)]
+        return "OK " + self._kv(f)
+
+    # -- timed TTL outputs ------------------------------------------------
+    @staticmethod
+    def _out_reply(r) -> str:
+        k, q, free = r
+        return "OK n=%d queued=%d free=%d" % (k, q, free)
+
+    def _ttl_out_enable(self, s, a):
+        """ttl_out_enable <mask> [force] -> OK <oe>: the outputs that drive
+        their pin (bit i = output i = PMOD1_i; 0 = high-Z). A pin newly
+        driven whose read-back (OE 0) is low or changes is driven from
+        outside: ERR, nothing changed, unless force."""
+        if not (len(a) == 1 or (len(a) == 2 and a[1] == "force")):
+            raise ProtocolError("usage: ttl_out_enable <mask> [force]")
+        return "OK %d" % self.be.ttl_out_enable(_int(a[0], "mask", 0, 255), force=len(a) == 2)
+
+    def _set_ttl_out(self, s, a):
+        """set_ttl_out <mask> <value> -> OK <levels>: at once."""
+        self._nargs(a, 2, "set_ttl_out <mask> <value>")
+        return "OK %d" % self.be.ttl_out_set(_int(a[0], "mask", 0, 255), _int(a[1], "value", 0, 255))
+
+    def _ttl_out_at(self, s, a):
+        """ttl_out_at <ticks> <mask> <value> -> OK queued=<n> free=<n>."""
+        self._nargs(a, 3, "ttl_out_at <ticks> <mask> <value>")
+        r = self.be.ttl_out_queue([(_int(a[0], "ticks", 0, (1 << 64) - 1), _int(a[1], "mask", 0, 255),
+                                    _int(a[2], "value", 0, 255))])
+        return "OK queued=%d free=%d" % (r[1], r[2])
+
+    def _ttl_out_seq(self, s, a):
+        """ttl_out_seq t,m,v t,m,v ... -> OK n=<k> queued=<n> free=<n>: one
+        atomic batch (k: events queued after merging those of one beat)."""
+        usage = "ttl_out_seq <ticks>,<mask>,<value> ..."
+        if not a:
+            raise ProtocolError(f"usage: {usage}")
+        ev = []
+        for i, tok in enumerate(a):
+            f = tok.split(",")
+            if len(f) != 3:
+                raise ProtocolError(f"event {i} '{tok}': want <ticks>,<mask>,<value> (usage: {usage})")
+            ev.append((_int(f[0], "ticks", 0, (1 << 64) - 1), _int(f[1], "mask", 0, 255),
+                       _int(f[2], "value", 0, 255)))
+        return self._out_reply(self.be.ttl_out_queue(ev))
+
+    def _ttl_out_pulse(self, s, a):
+        """ttl_out_pulse <ticks> <mask> <width_ticks> -> OK n=2 queued= free=:
+        the outputs of mask high at ticks, low width_ticks later."""
+        self._nargs(a, 3, "ttl_out_pulse <ticks> <mask> <width_ticks>")
+        return self._out_reply(self.be.ttl_out_pulse(_int(a[0], "ticks", 0, (1 << 64) - 1),
+                                                     _int(a[1], "mask", 0, 255),
+                                                     _int(a[2], "width_ticks", 1, (1 << 64) - 1)))
+
+    def _ttl_out_flush(self, s, a):
+        """ttl_out_flush -> OK: every queued event discarded (none executes)."""
+        self._nargs(a, 0, "ttl_out_flush")
+        self.be.ttl_out_flush()
+        return "OK"
+
+    def _set_ttl_out_mode(self, s, a):
+        """set_ttl_out_mode apply_late|drop -> OK <mode>: a late event is
+        executed at once (apply_late) or not at all (drop, the default);
+        counted late either way."""
+        self._nargs(a, 1, "set_ttl_out_mode apply_late|drop")
+        if a[0] not in ("apply_late", "drop"):
+            raise ProtocolError(f"bad mode '{a[0]}' (want apply_late|drop)")
+        return "OK " + self.be.ttl_out_mode(a[0])
+
+    def _get_ttl_out(self, s, a):
+        """get_ttl_out -> OK key=value;... (no claim). Without outputs:
+        OK n=0;note=<why>."""
+        self._nargs(a, 0, "get_ttl_out")
+        if not self.be.ttl_out_n:
+            return "OK " + self._kv([("n", 0), ("note", _kvsafe(self.be.ttl_out_note()))])
+        st = self.be.ttl_out_status()
+        keys = ("n", "levels", "oe", "pins", "queued", "free", "depth", "executed", "late", "late_flag",
+                "seq_err", "full", "flushed", "pushed", "last", "d_out_beats", "beat_ticks",
+                "latency_ticks", "mode", "revision", "epoch", "keep", "busy", "refused_busy", "purges",
+                "min_pin_ticks", "stuck", "stuck_why", "late_applied", "late_dropped")
+        return "OK " + self._kv([(k, _kvsafe(st[k]) if k == "stuck_why" else st[k]) for k in keys])
+
     def _get_time(self, s, a):
         self._nargs(a, 0, "get_time")
         return "OK %d" % self.be.get_time()
@@ -702,8 +906,11 @@ class ControlCore:
             if not a[4].startswith("otw="):
                 raise ProtocolError(f"bad option '{a[4]}' (want otw=<fmt>)")
             otw = self._otw_option(a[4], "tx")
-        buf, fc, base = self.be.stream_setup_tx(ch, _ipv4(a[1]), _mac(a[2]),
-                                                _port(a[3], "async_port"), otw=otw)
+        dst = (_ipv4(a[1]), _mac(a[2]), _port(a[3], "async_port"))
+        # one status destination per claim (TTL subscribed: the same)
+        self.be.check_tx_destination(*dst)
+        buf, fc, base = self.be.stream_setup_tx(ch, dst[0], dst[1], dst[2], otw=otw)
+        self.be.note_tx_destination(dst)
         self._tx_otw = self._otw_pref = otw
         self._tx_setup = True
         # 3rd token: the free-running consumed-word count the host must use as
@@ -713,6 +920,7 @@ class ControlCore:
     def _stream_stop_tx(self, s, a):
         self._nargs(a, 1, "stream_stop_tx <ch>")
         self.be.stream_stop_tx(self._ch(a, 0, "tx"))
+        self.be.note_tx_destination(None)
         self._tx_setup = False
         return "OK"
 
@@ -822,6 +1030,11 @@ class ControlCore:
     def _stats(self, s, a):
         self._nargs(a, 0, "stats")
         return "OK " + self._kv(sorted(self.be.stats().items()))
+
+
+def _kvsafe(v) -> str:
+    """A free-text value inside a key=value;... reply."""
+    return str(v).replace(";", ",").replace("=", ":").replace("\n", " ")
 
 
 def _one_line(msg: str) -> str:

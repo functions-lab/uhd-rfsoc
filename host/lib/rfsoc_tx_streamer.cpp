@@ -111,6 +111,16 @@ tx_streamer_impl::tx_streamer_impl(
     const auto recv_port = uint16_t(parse_ll(arg("recv_port", std::to_string(kRecvPortBase)), "recv_port"));
     const auto async_base = uint16_t(parse_ll(
         arg("async_port", std::to_string(recv_port + kAsyncOffset)), "async_port"));
+    // with TTL subscribed the FPGA has one async destination,
+    // the device's, and the TTL events travel in its status packets
+    if (_st->ttl_subscribed and async_base != _st->async_port)
+        throw uhd::value_error("rfsoc: TX stream async port " + std::to_string(async_base)
+                               + " differs from the device's async port "
+                               + std::to_string(_st->async_port)
+                               + ", where the TTL events are sent (one async destination per "
+                                 "device): drop the stream args async_port= / recv_port=, or pass "
+                                 "async_port=" + std::to_string(async_base)
+                               + " as a device arg instead");
 
     for (const size_t ch : args.channels) {
         if (ch >= _st->num_tx)

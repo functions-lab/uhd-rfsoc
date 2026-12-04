@@ -28,7 +28,9 @@ import logging
 import math
 import os
 import sys
+import time
 from abc import ABC, abstractmethod
+from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 import rx_beamformer
@@ -391,6 +393,11 @@ class Backend(ABC):
         """Per-channel rates the installed builds with the CURRENT channel
         count deliver, descending (rate changes stay within one N, §9)."""
         return [self.samp_rate]
+
+    def retune_rates(self) -> List[float]:
+        """The other rates of this N a rate change reaches by retuning the
+        loaded bitstream in place (a TTL hold), not by a reload."""
+        return []
 
     def rx_rates(self, ch: int) -> List[float]:
         return self.available_rates()
@@ -790,6 +797,313 @@ class Backend(ABC):
             raise BackendError(f"unsupported time source {src}")
         self._time_source = src
 
+    # -- TTL event inputs ----------------------------------------------------------
+    # The FPGA timestamps the edges and sends them itself, in TTL status
+    # packets (udp_player's status sender) on the 100G link, to the status
+    # destination ttl_subscribe gives; here only the configuration and the
+    # read-back (AXI-Lite). A backend whose bitstream has inputs sets _ttl_n
+    # and implements _ttl_hw_write / _ttl_hw_read.
+    # The status destination is one per claim: the TX status packets (FC,
+    # events) and the TTL ones share it, so while subscribed a TX stream must
+    # name the same one, and a subscribe must name the TX stream's.
+    TTL_DEFAULTS = dict(rise=0, fall=0, test=0, test_half=1, gap=1024)
+    # the floor (the RTL clamps to it too; an earlier image clamps at 8, so
+    # the daemon enforces it there): one TTL status packet is 312 B of 100G
+    # line time (288 + FCS + preamble + gap = 8.04 tx_clk cycles), so a
+    # packet credit every 640 cycles (1.99 us) is at most 1.26 % of the line
+    TTL_GAP_MIN = 640
+
+    @property
+    def ttl_n(self) -> int:
+        """TTL inputs of the loaded bitstream (0: none)."""
+        return getattr(self, "_ttl_n", 0)
+
+    def _ttl_need(self) -> dict:
+        if self.ttl_n == 0:
+            raise BackendError("no TTL inputs in this bitstream (info ttl=0)")
+        if getattr(self, "_ttl_cfg", None) is None:
+            self._ttl_cfg = dict(self.TTL_DEFAULTS, dst=None)
+        return self._ttl_cfg
+
+    def _ttl_hw_write(self, cfg: dict) -> None:
+        raise BackendError("no TTL inputs in this bitstream (info ttl=0)")
+
+    def _ttl_hw_read(self) -> dict:
+        raise BackendError("no TTL inputs in this bitstream (info ttl=0)")
+
+    def ttl_configure(self, **kw) -> dict:
+        """Change any of rise, fall, test (masks), test_half (beats), gap
+        (tx_clk cycles); returns the configuration in effect."""
+        cfg = dict(self._ttl_need())
+        full = (1 << self.ttl_n) - 1
+        for k, v in kw.items():
+            v = int(v)
+            if k in ("rise", "fall", "test"):
+                if not 0 <= v <= full:
+                    raise BackendError(f"TTL {k} mask {v} beyond the {self.ttl_n} inputs (0..{full})")
+            elif k == "test_half":
+                if not 1 <= v <= 0xFFFFFFFF:
+                    raise BackendError(f"TTL test half period {v} beats not in 1..4294967295")
+            elif k == "gap":
+                if not self.TTL_GAP_MIN <= v <= 0xFFFF:
+                    raise BackendError(f"TTL gap {v} not in {self.TTL_GAP_MIN}..65535 cycles (the "
+                                       f"floor {self.TTL_GAP_MIN} = 1.99 us: a TTL status packet is "
+                                       f"312 B of line time, at most 1.26 % of the 100G line)")
+            else:
+                raise BackendError(f"unknown TTL setting {k}")
+            cfg[k] = v
+        self._ttl_hw_write(cfg)
+        self._ttl_cfg = cfg
+        return cfg
+
+    def ttl_subscribe(self, ip: str, mac: str, port: int) -> None:
+        cfg = dict(self._ttl_need(), dst=(ip, mac.lower(), int(port)))
+        tx = self.tx_destination()
+        if tx is not None and tx != cfg["dst"]:
+            raise BackendError(
+                "async destination is %s/%s:%d (the TX stream's); TTL events travel in the same "
+                "status packets: subscribe with that destination, or stop the TX stream "
+                "(stream_stop_tx) first" % (tx[0], tx[1], tx[2]))
+        self._ttl_hw_write(cfg)
+        self._ttl_cfg = cfg
+
+    def ttl_destination(self) -> Optional[Tuple[str, str, int]]:
+        """(ip, mac, async port) while TTL is subscribed, else None."""
+        cfg = getattr(self, "_ttl_cfg", None) if self.ttl_n else None
+        return None if cfg is None else cfg.get("dst")
+
+    def tx_destination(self) -> Optional[Tuple[str, str, int]]:
+        """(ip, mac, async port) of the TX stream set up, else None."""
+        return getattr(self, "_tx_dst", None)
+
+    def note_tx_destination(self, dst: Optional[Tuple[str, str, int]]) -> None:
+        """The TX stream's async destination (stream_setup_tx), None when it stops."""
+        self._tx_dst = None if dst is None else (dst[0], dst[1].lower(), int(dst[2]))
+
+    def check_tx_destination(self, ip: str, mac: str, port: int) -> None:
+        """stream_setup_tx while TTL is subscribed: the same async destination
+        or an error saying what to do."""
+        d = self.ttl_destination()
+        if d is not None and d != (ip, mac.lower(), int(port)):
+            raise BackendError(
+                "async destination is %s/%s:%d (TTL events subscribed): open the TX stream with "
+                "async_port=%d (the device's), or ttl_subscribe off first" % (d[0], d[1], d[2], d[2]))
+
+    def ttl_unsubscribe(self) -> None:
+        if self.ttl_n and getattr(self, "_ttl_cfg", None) is not None:
+            cfg = dict(self._ttl_cfg, dst=None)
+            self._ttl_hw_write(cfg)
+            self._ttl_cfg = cfg
+
+    def ttl_status(self) -> dict:
+        cfg = self._ttl_need()
+        st = dict(self._ttl_hw_read())
+        st["dst"] = cfg["dst"]
+        st["time_bases"] = self.ttl_time_bases()
+        st["hold_log"] = self.ttl_hold_log()
+        st.update(self._ttl_activity(st["counts"]))
+        return st
+
+    TTL_ACTIVE_S = 2.0
+
+    def _ttl_activity(self, counts) -> dict:
+        """Which inputs are active (get_ttl active=): those whose
+        TTL_COUNT a read (any client's get_ttl; each compares with the
+        previous one) saw move within the last active_ms (TTL_ACTIVE_S) --
+        by age, so reads back to back (a host's property tree reads
+        get_ttl for every node) do not hide a slow input; edge_age_ms: per
+        input, ms since a read last saw its count move ("-": never since the
+        FPGA load). A count moves only for the edges enabled (set_ttl):
+        enable both on every input to see every wired one (ttl_check.py
+        --inputs auto)."""
+        now = getattr(self, "_ttl_clock", time.monotonic)()
+        prev = getattr(self, "_ttl_seen", None)
+        counts = [int(c) for c in counts]
+        if prev is None or len(prev[1]) != len(counts):
+            prev = (now, list(counts), [None] * len(counts))
+        _, old, last = prev
+        last = list(last)
+        for i, (c, o) in enumerate(zip(counts, old)):
+            if c != o:
+                last[i] = now
+        self._ttl_seen = (now, counts, last)
+        active = sum(1 << i for i, t in enumerate(last) if t is not None and now - t <= self.TTL_ACTIVE_S)
+        return dict(active=active, active_ms=round(self.TTL_ACTIVE_S * 1e3),
+                    edge_age_ms=[None if t is None else round((now - t) * 1e3) for t in last])
+
+    # -- time base generations ------------------------------------------------------
+    # Every event carries the generation of the time base its time is in
+    # (TTL_TBGEN: +1 at every load of the timekeeper and at the end of the
+    # ADC reset). The daemon keeps, per FPGA load (session), which generation
+    # began with which tick rate and why: (session, generation, tick rate,
+    # cause, ticks loaded or None), cause start (the bring-up), set_time (a
+    # client's load now), retune / reload (the daemon's load after a rate or
+    # channel change). The daemon writes TIME_CTRL itself for every load. The
+    # last TTL_TBASES generations are kept.
+    TTL_TBASES = 64
+
+    def _tb_session(self) -> int:
+        return getattr(self, "_ttl_session", 0)
+
+    def _tb_last(self) -> Optional[int]:
+        for e in reversed(getattr(self, "_tbases", None) or ()):
+            if e[0] == self._tb_session():
+                return e[1]
+        return None
+
+    def _tb_add(self, gen: int, cause: str, ticks: Optional[int]) -> None:
+        if getattr(self, "_tbases", None) is None:
+            self._tbases = deque(maxlen=self.TTL_TBASES)
+        self._tbases.append((self._tb_session(), int(gen), float(self.tick_rate), cause,
+                             None if ticks is None else int(ticks)))
+
+    def _tb_record(self, gen: int, cause: str, ticks: Optional[int]) -> None:
+        """A load the daemon did, which began generation `gen`."""
+        self._tb_add(gen, cause, ticks)
+
+    def ttl_time_bases(self) -> list:
+        return list(getattr(self, "_tbases", None) or ())
+
+    # The TTL holds (the inputs not watched while the converter clock
+    # changes), the last TTL_TBASES: (session, hold count after it began,
+    # generation and device time read just before it began, generation and
+    # device time read once its release was confirmed): an outer bracket --
+    # the hold began after the first and ended before the second. Each bound
+    # is off by the register polling (the hold's confirmation is polled
+    # every 0.2 ms: under ~1 ms). Last, the release check: "ok", or
+    # "bad/<what changed>" -- the state the hold froze (event count, drops,
+    # per-input counters, hold count) read once the hold was confirmed and
+    # again before the release, and the generation against the loads the
+    # daemon made: a change means the hold did not protect it.
+    def _ttl_hold_log_add(self, holds: int, gen_on: int, t_on: int, gen_off: int, t_off: int,
+                          check: str = "ok") -> None:
+        if getattr(self, "_tholds", None) is None:
+            self._tholds = deque(maxlen=self.TTL_TBASES)
+        self._tholds.append((self._tb_session(), int(holds), int(gen_on), int(t_on), int(gen_off), int(t_off),
+                             str(check)))
+
+    def ttl_hold_log(self) -> list:
+        return list(getattr(self, "_tholds", None) or ())
+
+    def ttl_reset(self) -> None:
+        """Claim released: every input disabled, the test generator off,
+        TTL_SEND off (the reset state: nothing is sent; queued and staged
+        records are discarded and counted, PLY TTL_DISCARDED). The player's
+        status destination stays (a subscribe or stream_setup_tx rewrites it)."""
+        if self.ttl_n:
+            self._ttl_cfg = dict(self.TTL_DEFAULTS, dst=None)
+            self._ttl_hw_write(self._ttl_cfg)
+        else:
+            self._ttl_cfg = None
+
+    def ttl_restore(self) -> None:
+        """After a reload: the kept configuration into the new bitstream (if
+        it has TTL inputs; a mask is cut to its inputs)."""
+        cfg = getattr(self, "_ttl_cfg", None)
+        if cfg is None or self.ttl_n == 0:
+            return
+        full = (1 << self.ttl_n) - 1
+        cfg = dict(cfg, rise=cfg["rise"] & full, fall=cfg["fall"] & full, test=cfg["test"] & full)
+        self._ttl_hw_write(cfg)
+        self._ttl_cfg = cfg
+
+    # -- TTL input pins and timed TTL outputs (ttl_out.py) ------------------------
+    # A backend whose bitstream has outputs sets _tout (ttl_out.TtlOut) at
+    # every bring-up; without, _tout_note says why (get_ttl_out note=, and
+    # the ERR of every other output command).
+    _tout = None
+    _tout_note = "no TTL outputs in this bitstream"
+    keep_ttl_out = False          # --keep-ttl-out / config keep_ttl_out
+
+    @property
+    def ttl_pins(self) -> str:
+        """Where the TTL inputs are (info ttl_pins=): pmod0 | none."""
+        return getattr(self, "_ttl_pins", "none") if self.ttl_n else "none"
+
+    @property
+    def ttl_out_n(self) -> int:
+        return self._tout.n if self._tout is not None else 0
+
+    def ttl_out_note(self) -> str:
+        return self._tout_note
+
+    def _tout_need(self):
+        t = self._tout
+        if t is None:
+            raise BackendError(f"no TTL outputs: {self._tout_note}")
+        return t
+
+    def _tout_do(self, fn, *a):
+        from ttl_out import TtlOutError
+        try:
+            return fn(*a)
+        except TtlOutError as e:
+            raise BackendError(str(e))
+        except RuntimeError as e:          # a register path refused (eth100g)
+            raise BackendError(str(e))
+
+    def ttl_out_enable(self, mask: int, force: bool = False) -> int:
+        return self._tout_do(self._tout_need().enable, mask, force)
+
+    def ttl_out_set(self, mask: int, value: int) -> int:
+        return self._tout_do(self._tout_need().set_now, mask, value)
+
+    def ttl_out_queue(self, events) -> Tuple[int, int, int]:
+        return self._tout_do(self._tout_need().queue, events)
+
+    def ttl_out_pulse(self, t: int, mask: int, width: int) -> Tuple[int, int, int]:
+        return self._tout_do(self._tout_need().pulse, t, mask, width)
+
+    def ttl_out_flush(self) -> None:
+        self._tout_do(self._tout_need().flush)
+
+    def ttl_out_mode(self, mode: str) -> str:
+        return self._tout_do(self._tout_need().set_mode, mode)
+
+    def ttl_out_status(self) -> dict:
+        return self._tout_do(self._tout_need().status)
+
+    def ttl_out_release(self, why: str = "claim released") -> None:
+        """Claim end, a new claim, daemon exit: flush, levels 0, OE 0
+        (keep_ttl_out: only the flush). Nothing without outputs."""
+        t = self._tout
+        if t is not None:
+            t.release(why)
+
+    def _ttl_out_before(self) -> Optional[dict]:
+        """Before a time base change: the queue's state (None: no outputs)."""
+        t = self._tout
+        if t is None:
+            return None
+        try:
+            return t.before_change()
+        except Exception as e:      # an unusable FPGA: its own error says so
+            log.warning("TTL outputs before a time base change: %s", e)
+            return None
+
+    def _ttl_out_before_clock(self, snap: Optional[dict], cause: str) -> None:
+        """The hold confirmed, before the converter clock is touched: the
+        hold's purge over, or BackendError (the clock change
+        refused; never swallowed like the two around it)."""
+        t = self._tout
+        if snap is None or t is None or snap.get("obj") is not t:
+            return
+        from ttl_out import TtlOutError
+        try:
+            t.before_clock(snap, cause)
+        except TtlOutError as e:
+            raise BackendError(f"clock change refused before the clock was touched: {e}")
+
+    def _ttl_out_after(self, snap: Optional[dict], cause: str, wait: bool = True) -> None:
+        """After it (same FPGA only: a reload took the old queue with it)."""
+        t = self._tout
+        if snap is None or t is None or snap.get("obj") is not t:
+            return
+        try:
+            t.after_change(snap, cause, wait)
+        except Exception as e:
+            log.warning("TTL outputs after the %s: %s", cause, e)
+
     def get_time_source(self) -> str:
         return getattr(self, "_time_source", "internal")
 
@@ -797,7 +1111,8 @@ class Backend(ABC):
     def stats(self) -> Dict[str, object]: ...
 
     def close(self) -> None:
-        for fn in (self.stop_streaming, lambda: self.stream_stop_tx(0)):
+        for fn in (self.stop_streaming, lambda: self.stream_stop_tx(0),
+                   lambda: self.ttl_out_release("daemon exit")):   # pins high-Z
             try:
                 fn()
             except Exception:  # pragma: no cover

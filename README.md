@@ -53,6 +53,10 @@ The board's FPGA streams I/Q samples to the host over a 100 GbE link, a daemon o
 <td><b>Trade sample width for bandwidth.</b> The FPGA converts between the converters' 16-bit samples and sc16, sc12 or sc8 on the wire, so a narrower format carries a higher rate on the same link.</td>
 </tr>
 <tr>
+<td><b>TTL inputs and outputs</b></td>
+<td><b>Timestamped triggers in, timed pulses out (ZCU216).</b> Eight TTL inputs on PMOD0, each edge stamped in device time and sent to the host over the 100G link, and eight timed TTL outputs on PMOD1, set at a given device time. In the 1- and 16-channel fs 2500 builds. Tools and a wiring test: <a href="host/tools/README.md">host/tools/README.md</a>.</td>
+</tr>
+<tr>
 <td><b>Beamforming</b></td>
 <td><b>TX and RX phasers in the FPGA.</b> One complex weight per channel, set as a steering angle or as raw weights through UHD, for beamforming and calibration.</td>
 </tr>

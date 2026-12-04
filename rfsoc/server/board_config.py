@@ -15,6 +15,9 @@ No IP address is written into the code. What the daemon needs to know:
       data_mac = <fpga data mac>    optional: derived from the board's eth0 MAC
       name     = <device name>      optional: discovery name (default: the board,
                                     e.g. zcu216 or rfsoc4x2)
+      keep_ttl_out = 0 | 1          optional (ZCU216 TTL builds): 1 = the timed TTL outputs keep
+                                    their levels and OE at claim end and exit
+                                    (default 0: levels 0, OE 0, every pin high-Z)
 
   `key = value` lines, `#` comments. Searched in this order:
   $UHD_RFSOC_CONF, <this directory>/uhd_rfsoc.conf, /etc/uhd_rfsoc.conf.
@@ -32,7 +35,7 @@ from typing import Dict, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONF_NAME = "uhd_rfsoc.conf"
-KEYS = ("data_ip", "data_mac", "name", "clock_source")
+KEYS = ("data_ip", "data_mac", "name", "clock_source", "keep_ttl_out")
 CLOCK_SOURCES = ("internal", "external")
 _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 
@@ -67,7 +70,30 @@ def parse(text: str, where: str = "<config>") -> Dict[str, str]:
         cfg["data_mac"] = check_mac(cfg["data_mac"], f"{where}: data_mac")
     if "clock_source" in cfg:
         cfg["clock_source"] = check_clock_source(cfg["clock_source"], f"{where}: clock_source")
+    if "keep_ttl_out" in cfg:
+        cfg["keep_ttl_out"] = "1" if check_bool(cfg["keep_ttl_out"], f"{where}: keep_ttl_out") else "0"
     return cfg
+
+
+def check_bool(s: str, what: str) -> bool:
+    v = str(s).strip().lower()
+    if v in ("1", "yes", "true", "on"):
+        return True
+    if v in ("0", "no", "false", "off"):
+        return False
+    raise ConfigError(f"{what}: {s!r} is not 0|1 (yes|no, true|false, on|off)")
+
+
+def keep_ttl_out(arg: bool = False, config: Optional[str] = None) -> Tuple[bool, str]:
+    """Whether the timed TTL outputs (ttl_out.py) keep their levels and OE at claim
+    end and daemon exit (else: flush, levels 0, OE 0 -- every pin high-Z).
+    --keep-ttl-out over the config key keep_ttl_out, default no."""
+    if arg:
+        return True, "--keep-ttl-out"
+    cfg, where = load(config)
+    if cfg.get("keep_ttl_out"):
+        return cfg["keep_ttl_out"] == "1", str(where)
+    return False, "default"
 
 
 def load(path: Optional[str] = None) -> Tuple[Dict[str, str], Optional[str]]:

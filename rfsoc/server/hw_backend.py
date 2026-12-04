@@ -53,6 +53,7 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 
 from backend import (Backend, BackendError, default_fc_interval, DSA_MAX_DB,
@@ -583,6 +584,8 @@ class _Unusable:
 
 
 class HwBackend(Backend):
+    # where the TTL inputs are (pmod0 on a ZCU216 TTL build): at bring-up
+    _ttl_pins = "none"
 
     def __init__(self, bitstream: str, data_ip: str, data_mac: str,
                  lib_root: Optional[str] = None, load: bool = True,
@@ -593,7 +596,8 @@ class HwBackend(Backend):
                  timeout: float = 5.0, printer=None,
                  variants: Optional[List[Variant]] = None,
                  nco_phase_reset: str = "all", rx_chain_grace_s: float = 0.001,
-                 board: Optional[Board] = None, clock_source: str = "external"):
+                 board: Optional[Board] = None, clock_source: str = "external",
+                 keep_ttl_out: bool = False):
         # the board: given, else the one the bitstream's name belongs to
         self.board = board or board_of_bitstream(bitstream) or get_board(None)
         self.product = self.board.prefix          # discovery product= (zcu216 / rfsoc4x2)
@@ -612,6 +616,9 @@ class HwBackend(Backend):
         self._board_clock_source = clock_source     # what bring-up programs
         self._clock_source = clock_source           # what the client last asked for (get_clock_source)
         self._time_source = "internal"
+        # the timed TTL outputs' levels and OE kept at claim end / exit
+        # (default: flush, levels 0, OE 0 -- every pin high-Z)
+        self.keep_ttl_out = bool(keep_ttl_out)
         self._allow_unlocked = allow_unlocked
         self._refclk = refclk
         self._link = dict(rsfec=rsfec, rxpol=rxpol, txpol=txpol, dfe=dfe,
@@ -629,7 +636,6 @@ class HwBackend(Backend):
         # warned about when it enters a zone beyond the first (zone_warning)
         self._nco_zone: Dict[Tuple[str, int], int] = {}
         self._default_rx_freq, self._default_tx_freq = float(rx_freq), float(tx_freq)
-        self._time_set = False
         self._streaming_cfg = None
         self.reloads = 0
         self.reload_settle_s = float(os.environ.get("UHD_RFSOC_RELOAD_SETTLE_S", "4.0"))
@@ -726,6 +732,11 @@ class HwBackend(Backend):
         except RuntimeError:
             asyncio.set_event_loop(asyncio.new_event_loop())
         self.ol = self._RFSoCOverlay(path_to_bitstream=bitstream, download=load)
+        if not load:
+            # an FPGA left running by a previous daemon still has its TTL
+            # masks and destination live; the bring-up below changes the
+            # converter clock (RfdcTask, MTS): quiet the inputs first
+            self._ttl_quiet_attached(self.ol)
 
         # 2. compiled geometry -> NEW_CONFIG -----------------------------------
         rfdc_key, params = _rfdc_params(self.ol)
@@ -854,6 +865,11 @@ class HwBackend(Backend):
         self.link = link_bringup(self.eth, refclk=refclk, pr=pr, **self._link)
         pr(f"[e] MAC/IP {self.data_mac} {self.data_ip} -> streamer + player (ARP on)")
         self.eth.set_addresses(self.data_mac, self.data_ip)
+        # TTL event inputs (reset state: all disabled, nothing sent
+        # until a client subscribes; _restore re-applies a client's settings)
+        self._ttl_bring_up(pr)
+        # timed TTL outputs (safe state: flushed, levels 0, OE 0)
+        self._ttl_out_bring_up(pr)
         # the DAC is fed by the UDP player, always (dac_src = 0 would select
         # udp_player's tied-off s_axis_dma input); an idle player outputs zeros
         self.eth.player_enable()
@@ -896,6 +912,15 @@ class HwBackend(Backend):
     # -- builds: one bitstream per (channel count, converter factor) --------------
     def available_rates(self):
         return self.rates_for(self.num_channels)
+
+    def retune_rates(self):
+        cur = self._cur()
+        if cur is None:
+            return []
+        same = os.path.realpath(cur.bitstream)
+        return sorted((r for (k, r), v in self.variants.items()
+                       if k == self.num_channels and r != cur.rate and v.retunable
+                       and os.path.realpath(v.bitstream) == same), reverse=True)
 
     def rates_for(self, n):
         return sorted((r for k, r in self.variants if k == int(n)), reverse=True)
@@ -963,28 +988,34 @@ class HwBackend(Backend):
             pr(f"==== RATE CHANGE {old.rate / 1e6:g} -> {v.rate / 1e6:g} MS/s: "
                f"{v.name} retuned in place, F {old.factor} -> {v.factor}, "
                f"converter clock {v.fabric_mhz:g} MHz; streaming stops ====")
-            state = self._quiesce()
-            try:
-                self._retune_hw(v)
-            except Exception as e:
-                log.exception("retune of %s to F=%d failed", v.name, v.factor)
-                msg = f"rate change to {v.rate:.17g} ({v.name} F={v.factor}) failed: {e}"
-                pr(f"==== {msg}; going back to F={old.factor} ====")
+            # the event inputs held from before anything is touched until
+            # the time is loaded in the new tick rate (_restore); a hold that
+            # is refused leaves everything as it was (streams included)
+            with self._ttl_held("retune"):
+                state = self._quiesce()
                 try:
-                    self._retune_hw(old)
-                    self._restore(state)
-                except Exception as e2:
-                    log.exception("retune back to F=%d failed", old.factor)
+                    self._retune_hw(v)
+                except Exception as e:
+                    log.exception("retune of %s to F=%d failed", v.name, v.factor)
+                    msg = f"rate change to {v.rate:.17g} ({v.name} F={v.factor}) failed: {e}"
+                    pr(f"==== {msg}; going back to F={old.factor} ====")
                     try:
-                        self._reload(old, state)
-                    except Exception as e3:
-                        why = (f"{msg}; retune back failed ({e2}); reloading "
-                               f"{old.name} failed too: {e3}")
-                        self.eth = self.my = _Unusable(why)
-                        self.bf = self.rbf = None
-                        raise BackendError(why)
-                raise BackendError(f"{msg}; F={old.factor} restored ({old.rate:.17g} S/s)")
-            self._restore(state)
+                        self._retune_hw(old)
+                        self._restore(state, "retune")
+                    except Exception as e2:
+                        log.exception("retune back to F=%d failed", old.factor)
+                        # the same step as before every reload: the old
+                        # FPGA's outputs high-Z and its queue flushed
+                        self._tout_before_drop(state)
+                        try:
+                            self._reload(old, state)
+                        except Exception as e3:
+                            why = (f"{msg}; retune back failed ({e2}); reloading "
+                                   f"{old.name} failed too: {e3}")
+                            self._set_unusable(why)
+                            raise BackendError(why)
+                    raise BackendError(f"{msg}; F={old.factor} restored ({old.rate:.17g} S/s)")
+                self._restore(state, "retune")
             self.reloads += 1
             pr(f"==== now {v.name} F={v.factor}: {v.nch} channel(s) at "
                f"{v.rate / 1e6:g} MS/s, tick_rate {self.tick_rate / 1e6:g} MHz; "
@@ -1102,12 +1133,15 @@ class HwBackend(Backend):
         tuned gets the daemon's initial frequency), stream_setup and
         stream_setup_tx (re-applied; the TX consumed-word count restarts at 0
         in the new FPGA, so the host must take a new baseline from a fresh
-        stream_setup_tx), the FPGA MAC/IP, the TX and RX beamformer state (§11). The
-        timekeeper is set to 0, unless a client had called set_time: then it
-        continues from the same instant plus the wall-clock time the reload
-        took, in the new build's ticks (each build has its own tick rate;
-        accuracy ~ms, so re-issue set_time after a switch if sample alignment
-        matters).
+        stream_setup_tx), the FPGA MAC/IP, the TX and RX beamformer state (§11).
+        Not kept: the timed TTL outputs -- disabled (OE 0) and flushed on the
+        old FPGA before it is dropped, OE 0 on the new one until the client's
+        ttl_out_enable (which watches the pins first). The
+        timekeeper always continues from the same instant plus the
+        wall-clock time the reload took, in the new build's ticks (each build
+        has its own tick rate; accuracy ~ms, so re-issue set_time after a
+        switch if sample alignment matters); 0 only if the old FPGA's time
+        could not be read.
         """
         old = self.variant
         pr = self._pr
@@ -1116,7 +1150,7 @@ class HwBackend(Backend):
             pr(f"==== {banner}: reloading {v.name} ({v.nch} ch, F={v.factor}, "
                f"fabric {v.fabric_mhz:g} MHz) and redoing the full bring-up; "
                f"streaming stops ====")
-            state = self._quiesce()
+            state = self._quiesce(reload=True)
             try:
                 self._reload(v, state)
             except Exception as e:
@@ -1128,8 +1162,7 @@ class HwBackend(Backend):
                 except Exception as e2:
                     log.exception("bring-up of %s failed too", old.name)
                     why = f"{msg}; reloading {old.name} failed too: {e2}"
-                    self.eth = self.my = _Unusable(why)
-                    self.bf = self.rbf = None   # no AXI access into an unknown PL
+                    self._set_unusable(why)
                     raise BackendError(why)
                 raise BackendError(f"{msg}; {old.name} restored ({old.nch} ch "
                                    f"at {old.rate:.17g} S/s)")
@@ -1145,14 +1178,23 @@ class HwBackend(Backend):
                f"tick_rate {self.tick_rate / 1e6:g} MHz; reload took "
                f"{time.monotonic() - t0:.1f} s ====")
 
-    def _quiesce(self) -> dict:
-        """Stop RX streaming and TX playback; snapshot what must survive."""
+    def _quiesce(self, reload: bool = False) -> dict:
+        """Stop RX streaming and TX playback; snapshot what must survive.
+        reload: this FPGA is about to be dropped (its TTL outputs disabled
+        and flushed first); a retune in place holds them instead (_ttl_held:
+        the hold purges the queue, the levels and OE stay)."""
         state = {"rx_cfg": self._rx_cfg, "tx_cfg": self._tx_cfg,
                  "rx_gain": dict(self._user_rx_gain),
                  "tx_gain": dict(self._user_tx_gain), "time": None}
         q = getattr(self, "_rxq", None)
         if q is not None:
             q.reset()               # queued / running stream commands are gone
+        # the old FPGA's outputs high-Z and its queue flushed BEFORE it
+        # is dropped: until PYNQ reprograms the PL its queue would still
+        # execute (an event due meanwhile would fire, a pulse be cut after
+        # its rising edge). Bounded: a purge that does not end is logged.
+        if reload:
+            self._tout_before_drop(state)
         try:
             if self.eth.streaming():
                 self.eth.stream_cmd("stop_cont", 0, True, 0)
@@ -1160,27 +1202,227 @@ class HwBackend(Backend):
                     log.warning("streamer not idle before reload")
             if self._tx_cfg is not None:
                 self.eth.player_stop()
-            if self._time_set:
-                state["time"] = (self.eth.get_time(), time.monotonic(),
-                                 self.tick_rate)
+            # the device time always goes on across the change (the
+            # same instant in the new tick rate), whether or not a client set
+            # it: read between two host stamps (D2: the instant it holds)
+            t, h, _half = self.eth.time_bracketed(self._host_clock())
+            state["time"] = (t, h, self.tick_rate)
         except Exception as e:     # the old FPGA is going away anyway
             log.warning("quiescing before reload: %s", e)
         return state
 
+    def _tout_before_drop(self, state: dict) -> None:
+        """The FPGA is about to be dropped: its TTL outputs high-Z and its
+        queue flushed (TtlOut.before_drop) into state["ttl_out"], which
+        _reload logs. Once per state (a fallback reload reuses it)."""
+        if getattr(self, "_tout", None) is None or "ttl_out" in state:
+            return
+        try:
+            state["ttl_out"] = self._tout.before_drop()
+        except Exception as e:
+            log.warning("TTL outputs before reload: %s", e)
+            state["ttl_out"] = dict(error=str(e))
+
+    def _set_unusable(self, why: str) -> None:
+        """Both the load and the fallback failed: the PL is unknown. No AXI
+        access into it from here on (the TTL outputs' too)."""
+        self.eth = self.my = _Unusable(why)
+        self.bf = self.rbf = None
+        self._tout = None
+        self._tout_note = f"the FPGA is unusable: {why}"
+
     def _reload(self, v: Variant, state: dict) -> None:
-        # drop the old overlay's drivers before PYNQ reprograms the PL
+        # drop the old overlay's drivers before PYNQ reprograms the PL; the
+        # TTL outputs' object too (it holds the old register object):
+        # _bring_up makes a new one when the load succeeds
         self.eth = self.my = self.rfdc_t = self.ol = self.bf = self.rbf = None
+        self._tout = None
+        self._tout_note = f"the FPGA is being reloaded ({v.name})"
         rx_freqs = [self._rx_freq_mem.get(c, self._default_rx_freq) for c in range(v.nch)]
         tx_freqs = [self._tx_freq_mem.get(c, self._default_tx_freq) for c in range(v.nch)]
         base = v if v.factor == v.built_factor else v.at_factor(v.built_factor)
+        out = state.pop("ttl_out", None)   # said once (a fallback reload reuses state)
+        if out is not None:
+            if "error" in out:
+                self._pr(f"[o] TTL outputs: reload: disabling / flushing the old FPGA's outputs failed "
+                         f"({out['error']}); it is dropped now")
+            elif out["purged"]:
+                self._pr(f"[o] TTL outputs: reload: OE 0 (high-Z) and {out['queued']} queued event(s) "
+                         f"flushed on the old FPGA before it was dropped (FLUSHED +{out['flushed']}; OE was "
+                         f"0x{out['oe']:02x}); the outputs stay disabled until ttl_out_enable")
+            else:
+                self._pr(f"[o] TTL outputs: reload: OE 0 (high-Z) on the old FPGA, but the purge did not end "
+                         f"(BUSY stuck; {out['queued']} event(s) were queued, FLUSHED +{out['flushed']}): it "
+                         f"is dropped anyway; the outputs stay disabled until ttl_out_enable")
         self._bring_up(v.bitstream, load=True, rx_freqs=rx_freqs,
                        tx_freqs=tx_freqs,
                        refclk="auto" if self._refclk else False, variant=base)
-        if v.factor != v.built_factor:
-            self._retune_hw(v)
-        self._restore(state)
+        with self._ttl_held("reload"):
+            if v.factor != v.built_factor:
+                self._retune_hw(v)
+            self._restore(state, "reload")
 
-    def _restore(self, state: dict) -> None:
+    @contextmanager
+    def _ttl_held(self, cause: str = "clock change"):
+        """Around a change of the converter clock: the inputs held
+        (_ttl_held_inputs) and the timed outputs' queue: every event
+        queued before it is discarded by the FPGA (the hold and the time load
+        change its time base); after the release the daemon waits until the
+        writer has seen that (revision 1: TTL_OUT_EPOCH r; revision 2: the
+        purge count moved and busy clear) and logs how many were
+        discarded (Backend._ttl_out_after). Revision 2: the
+        purge the hold begins is waited out (the rule) once the hold is
+        confirmed and BEFORE the caller touches the clock; not over:
+        BackendError, the hold written off, the clock untouched (BUSY
+        stuck). A reload in between (another
+        FPGA): nothing (its queue went with it)."""
+        out = self._ttl_out_before()
+        ok = False
+        try:
+            with self._ttl_held_inputs():
+                # the hold's purge over before the clock stops
+                self._ttl_out_before_clock(out, cause)
+                yield
+            ok = True
+        finally:
+            self._ttl_out_after(out, cause, wait=ok)
+
+    @contextmanager
+    def _ttl_held_inputs(self):
+        """Around a change of the converter clock: the TTL inputs held
+        (TTL_HOLD): on, and its effect confirmed, before the caller touches
+        anything (no event is produced or counted, none left in the
+        pipeline); if it is not confirmed, BackendError with the hold written
+        off again and the clock untouched (a retune in place: nothing else
+        touched either; a reload: the new FPGA is up, the reload fails). At
+        the end, before the release: the state the hold froze compared with
+        what it was once the hold was confirmed (_ttl_release); then off. A
+        build without TTL inputs: nothing."""
+        if not self.ttl_n or self.eth is None:
+            yield
+            return
+        # the hold log's bounds enclose the hold: this time is read before
+        # it begins, the other after its end is confirmed
+        session = self._tb_session()
+        on = (self.eth.ttl_tbgen(), self.eth.get_time())
+        h0 = self.eth.ttl_holds()
+        try:
+            holds = self.eth.ttl_hold(True)       # (written off again if refused)
+        except RuntimeError as e:
+            raise BackendError(f"clock change refused before the clock was touched: {e}")
+        frozen = None
+        try:
+            frozen = self._ttl_frozen() + ((h0 + 1) & 0xFF,)
+            self._pr(f"[t] TTL inputs held (hold {holds}, from after tick {on[1]} of "
+                     f"generation {on[0]}) for the clock change")
+            yield
+        finally:
+            self._ttl_release(session, on, frozen)
+
+    def _ttl_frozen(self) -> Tuple:
+        """What a hold must keep: events, drops, per-input counters, hold count."""
+        st = self.eth.ttl_state(self.ttl_n)
+        return (st["events"], st["drops"], tuple(st["counts"]), (st["hold"] >> 8) & 0xFF)
+
+    def _ttl_release(self, session: int, on: Tuple[int, int], frozen) -> None:
+        """End of a hold: the release check (A3: that the state survived the
+        clock change is assumed, flops with D = Q; here it is verified from
+        the registers, read through the clean AXI clock), the release, the
+        hold log entry."""
+        try:
+            if self.eth is None or not self.ttl_n:
+                return
+            same = self._tb_session() == session    # else another FPGA (a reload)
+            check = "ok"
+            if same and frozen is not None:
+                now = self._ttl_frozen()
+                bad = [name for name, a, b in (("events", frozen[0], now[0]), ("drops", frozen[1], now[1]),
+                                               ("holds", frozen[3], now[3])) if a != b]
+                bad += [f"count{i}" for i, (a, b) in enumerate(zip(frozen[2], now[2])) if a != b]
+                if frozen[3] != frozen[4]:               # this hold, and only it, counted
+                    bad.append(f"holdcount{frozen[3]}want{frozen[4]}")
+                g, want = self.eth.ttl_tbgen(), self._tb_last()
+                if want is not None and g != want:
+                    bad.append(f"generation{g}want{want}")
+                if bad:
+                    check = "bad/" + "+".join(bad)
+                    log.error("TTL hold check FAILED: changed during the hold: %s (before %s, after %s)",
+                              ", ".join(bad), frozen, now)
+                    self._pr(f"[t] TTL hold check FAILED: {', '.join(bad)} changed while the inputs "
+                             f"were held -- the clock change disturbed the TTL state (get_ttl hold_log)")
+            h = self.eth.ttl_hold(False)
+            off = (self.eth.ttl_tbgen(), self.eth.get_time())
+            # a reload in between (the way back of a failed retune) is another
+            # FPGA, whose own bracket logged its hold
+            if same:
+                self._ttl_hold_log_add(h, on[0], on[1], off[0], off[1], check)
+            self._pr(f"[t] TTL inputs watched again (from before tick {off[1]} of "
+                     f"generation {off[0]}; check {check})")
+        except Exception as e:     # an unusable FPGA: its own error says so
+            log.warning("releasing the TTL hold: %s", e)
+
+    # D2: a carried-over time whose read-back is further off than this is
+    # loaded once more (the second load corrects the residual)
+    CARRY_TOL_S = 10e-6
+
+    def _host_clock(self):
+        return getattr(self, "_clock", None) or time.monotonic
+
+    def _carry_time(self, t: int, h_old: float, old_tick: float, g0: Optional[int],
+                    cause: str) -> List[int]:
+        """Load the instant the old timekeeper read `t` at host instant
+        h_old (time_bracketed), in the new tick rate: value(h) = (t / old_tick
+        + h - h_old) * tick_rate, loaded with h = the instant the TIME_CTRL
+        strobe is predicted to land: three AXI-Lite writes after the stamp
+        (TIME_SET lo, hi, TIME_CTRL; a write from Python lands at the end of
+        its call), one write measured just before. Then read back between
+        host stamps: a residual above CARRY_TOL_S (and above the read's own
+        uncertainty) -- the board was busy during the load -- is corrected
+        by a second load, the write measured again. A timekeeper that does
+        not advance between two reads
+        cannot be checked: one load. Each load is a time base generation,
+        recorded with `cause`. -> the values loaded."""
+        pr, clock, rate = self._pr, self._host_clock(), self.tick_rate
+
+        def value(h):
+            return int(round((t / old_tick + (h - h_old)) * rate))
+
+        def residual():
+            a, ha, _ = self.eth.time_bracketed(clock)
+            b, hb, half = self.eth.time_bracketed(clock)
+            if b <= a:
+                return None, half
+            return (b - value(hb)) / rate, half
+
+        loads, res, half = [], None, 0.0
+        for k in range(2):
+            lead = 3 * self.eth.write_seconds(clock)
+            v, h0, h1 = self.eth.time_load_at(value, clock, lead)
+            loads.append(v)
+            if g0 is not None:
+                # the events after this load carry its generation
+                g = self.eth.ttl_wait_tbgen(g0)
+                self._tb_record(g, cause, v - v % self._beat_ticks())
+                g0 = g
+            res, half = residual()
+            # (a residual within the read's own uncertainty is not corrected)
+            if res is None or abs(res) <= max(self.CARRY_TOL_S, 2 * half) or k == 1:
+                break
+            pr(f"[r] timekeeper carry: read back {res * 1e6:+.1f} us off (the load did not land "
+               f"when predicted): a second load corrects it")
+        chk = ("not checked (the timekeeper did not advance between two reads)" if res is None
+               else f"read back {res * 1e6:+.1f} us +- {half * 1e6:.1f} us"
+               + (", after a second load" if len(loads) > 1 else ""))
+        pr(f"[r] timekeeper carried over: {loads[-1]} ticks (was {t} at {old_tick / 1e6:g} MHz "
+           f"+ the host time of the change; {chk})")
+        if res is not None and abs(res) > 2 * self.CARRY_TOL_S:
+            log.warning("time carried over %+.1f us off (read back); the protocol's bound is ~1 ms",
+                        res * 1e6)
+        if g0 is not None:
+            pr(f"[r] TTL: time base generation {g0} = tick rate {rate / 1e6:g} MHz ({cause})")
+        return loads
+
+    def _restore(self, state: dict, cause: str = "reload") -> None:
         pr = self._pr
         pr(f"[r] NCO RX {self._rx_freq} TX {self._tx_freq} Hz (restored per channel)")
         for ch, db in sorted(state["rx_gain"].items()):
@@ -1189,19 +1431,20 @@ class HwBackend(Backend):
         for ch, db in sorted(state["tx_gain"].items()):
             if ch < self.num_tx:
                 pr(f"[r] TX gain ch{ch} {self.set_tx_gain(ch, db):g} dB (restored)")
-        if state["time"] is None:
+        g0 = self.eth.ttl_tbgen() if self.ttl_n else None
+        if state["time"] is None:          # the old FPGA could not be read
+            now = 0
             self.eth.set_time(0)
-            pr("[r] timekeeper set to 0 (no client had set the time)")
+            pr("[r] timekeeper set to 0 (the time before the change could not be read)")
         else:
             t, mono, old_tick = state["time"]
-            # the same instant in the new build's ticks (differs only when the
-            # channel count changes the tick rate, i.e. to/from N = 16)
-            secs = t / old_tick + (time.monotonic() - mono)
-            now = int(round(secs * self.tick_rate))
-            self.eth.set_time(now)
-            pr(f"[r] timekeeper carried over: {now} ticks (was {t} at "
-               f"{old_tick / 1e6:g} MHz, + the wall-clock time of the reload; "
-               f"~ms accurate)")
+            loads = self._carry_time(t, mono, old_tick, g0, cause)
+            now = loads[-1]
+        if g0 is not None and state["time"] is None:
+            # the events after this load carry its generation
+            g = self.eth.ttl_wait_tbgen(g0)
+            self._tb_record(g, cause, now - now % self._beat_ticks())
+            pr(f"[r] TTL: time base generation {g} = tick rate {self.tick_rate / 1e6:g} MHz ({cause})")
         if state["rx_cfg"] is not None:
             spp, nports = self.stream_setup(**state["rx_cfg"])
             pr(f"[r] stream_setup re-applied: {state['rx_cfg']['host_ip']} port "
@@ -1211,6 +1454,11 @@ class HwBackend(Backend):
             pr(f"[r] stream_setup_tx re-applied; consumed-word count restarted "
                f"(new baseline {base}) -- the host must re-read it")
         self.bf_restore()
+        if self.ttl_n and getattr(self, "_ttl_cfg", None) is not None:
+            self.ttl_restore()
+            c = self._ttl_cfg
+            pr(f"[r] TTL: rise 0x{c['rise']:x} fall 0x{c['fall']:x} test 0x{c['test']:x} "
+               f"(half {c['test_half']} beats) gap {c['gap']}, TTL status packets to {c['dst']}")
         for kind, name in (("tx", "TX"), ("rx", "RX")):
             if self._bfk_has(kind):
                 st = self._bfk(kind)
@@ -1554,14 +1802,125 @@ class HwBackend(Backend):
         return self._tx_gain[ch]
 
     # -- time -------------------------------------------------------------------
+    def _beat_ticks(self) -> int:
+        return self.beat_slots * self.ticks_per_slot
+
     def set_time(self, ticks):
+        """A load now (a new time base generation; the outputs'
+        queue discarded -- the writer has seen the new base before this
+        returns, so an event queued next is not)."""
         with self._lock:
+            out = self._ttl_out_before()
+            self._set_time_load(ticks)
+            self._ttl_out_after(out, "set_time")
+
+    def _set_time_load(self, ticks):
+        with self._lock:
+            if not self.ttl_n:
+                self.eth.set_time(ticks)
+                return
+            # the generation this load begins (time_bases)
+            g0 = self.eth.ttl_tbgen()
             self.eth.set_time(ticks)
-            self._time_set = True      # a reload then carries the time over
+            g = self.eth.ttl_wait_tbgen(g0)
+            self._tb_record(g, "set_time", int(ticks) - int(ticks) % self._beat_ticks())
 
     def get_time(self):
         with self._lock:
             return self.eth.get_time()
+
+    # -- TTL event inputs: the register side of Backend.ttl_* -------------------
+    @staticmethod
+    def _ttl_quiet_attached(ol, eth_of=None) -> None:
+        """--no-load: every input off, nothing sent, the hold on (written,
+        not waited for: the converter clock may not be running), before the
+        bring-up touches any clock. _ttl_bring_up releases it. Any failure
+        (not one of our images: the ID check) only logged here; step 5 of
+        the bring-up reports it in its context."""
+        import eth100g as e
+        try:
+            eth = (eth_of or e.Eth100G)(ol)
+            # a previous daemon's queued output events flushed (gated on
+            # FEATURES [4]: page 1 of an older image is page 0)
+            eth.ttl_out_quiet()
+            if not eth.ttl_present():
+                return
+            eth.s.write(e.STR_TTL_HOLD, e.STR_TTL_HOLD_ON)
+            for reg in (e.STR_TTL_RISE, e.STR_TTL_FALL, e.STR_TTL_TEST):
+                eth.s.write(reg, 0)
+            # TTL_SEND off (revision 2); on a revision-1 image the same write
+            # is TTL_DST_PORT 0: no event frames either
+            eth.s.write(e.STR_TTL_SEND, e.STR_TTL_SEND_OFF)
+        except Exception as e:     # not our FPGA image: the bring-up says so
+            log.warning("quieting the TTL inputs of the attached FPGA: %s", e)
+
+    def _ttl_bring_up(self, pr) -> None:
+        """Every load: the reset state written out (with --no-load the FPGA
+        may still hold a previous daemon's masks and TTL_SEND) and a new
+        session value, copied into every TTL status packet: a host tells this
+        load from the previous one by it (its event index starts over)."""
+        from ttl_out import input_pins, pins_range
+        self._ttl_n, self._ttl_per_frame, self._ttl_depth = self.eth.ttl_info()
+        # where the inputs are: PMOD0 on a ZCU216 image with inputs
+        self._ttl_pins = input_pins(self._ttl_n, self.board.prefix)
+        if not self._ttl_n:
+            if self.eth.ttl_present():
+                from eth100g import TTL_REVISION
+                rev = self.eth.ttl_revision()
+                why = ("the events in TTL status packets" if rev == 1 else
+                       "time base generation, hold at a retune, the events in TTL status packets")
+                pr(f"[e] TTL: this bitstream's inputs are revision {rev}, this daemon needs "
+                   f"{TTL_REVISION} ({why}): not used (info ttl=0); rebuild the bitstream")
+            return
+        d = Backend.TTL_DEFAULTS
+        self.eth.ttl_write(d["rise"], d["fall"], d["test"], d["test_half"], d["gap"], None)
+        self._ttl_session = int.from_bytes(os.urandom(4), "little") or 1
+        self.eth.ttl_session(self._ttl_session)
+        self.eth.ttl_hold(False)       # --no-load: a daemon may have died mid-retune
+        self._tb_add(self.eth.ttl_tbgen(), "start", None)
+        role = "input i = PMOD0_i; all alike" if self._ttl_pins == "pmod0" else "input i"
+        pr(f"[e] TTL: {self._ttl_n} event inputs on {pins_range(self._ttl_pins, self._ttl_n)} ({role}), "
+           f"event FIFO {self._ttl_depth}, "
+           f"{self._ttl_per_frame} events per TTL status packet (all off, not subscribed), "
+           f"session 0x{self._ttl_session:08x}")
+
+    # -- timed TTL outputs: ttl_out.TtlOut per FPGA load --------------------------
+    def _ttl_out_bring_up(self, pr) -> None:
+        """Every load: the outputs of this bitstream (FEATURES [4]; never a
+        page-1 access without it), then the safe state (flush, levels 0, OE
+        0; --keep-ttl-out: the flush only)."""
+        from ttl_out import TtlOut, no_outputs_note
+        info = self.eth.ttl_out_info()
+        if not info[0]:
+            self._tout = None
+            self._tout_note = no_outputs_note(self.board.prefix, info[1])
+            pr(f"[o] TTL outputs: none ({self._tout_note})")
+            return
+        self._tout_note = ""
+        self._tout = t = TtlOut(self.eth, self._lock, self._beat_ticks, pr, info,
+                                keep=getattr(self, "keep_ttl_out", False),
+                                tick_rate=lambda: self.tick_rate)
+        t.release("bring-up")
+        n, rev, d_out, depth = info
+        pr(f"[o] TTL outputs: {n} on PMOD1_0..{n - 1} (output i = PMOD1_i), revision {rev}, queue {depth} "
+           f"events, D_OUT {d_out} beats ({d_out * self._beat_ticks()} ticks), mode {t.mode}; "
+           + ("levels and OE kept (--keep-ttl-out)" if t.keep else "levels 0, OE 0 (high-Z)"))
+
+    def _ttl_hw_write(self, cfg):
+        with self._lock:
+            if self.eth is None or not self.ttl_n:
+                raise BackendError("no TTL inputs in this bitstream (info ttl=0)")
+            self.eth.ttl_write(cfg["rise"], cfg["fall"], cfg["test"], cfg["test_half"],
+                               cfg["gap"], cfg["dst"])
+
+    def _ttl_hw_read(self):
+        with self._lock:
+            if self.eth is None or not self.ttl_n:
+                raise BackendError("no TTL inputs in this bitstream (info ttl=0)")
+            st = self.eth.ttl_state(self.ttl_n)
+        st.update(n=self.ttl_n, per_frame=self._ttl_per_frame, depth=self._ttl_depth,
+                  beat_ticks=self.beat_slots * self.ticks_per_slot)
+        return st
 
     # -- streaming --------------------------------------------------------------
     def otw_formats(self):

@@ -4,11 +4,17 @@
 // The 100G port is driven by DPDK's mlx5 PMD in *bifurcated, isolated* mode:
 // rte_flow rules steer only IPv4/UDP to <host ip>:[recv_port, recv_port+nports)
 // into DPDK RX queues (queue k = port k), and UDP to <host ip>:<async port>
-// (the FPGA's TX status, Protocol §7) into one more queue (queue nports, the
-// "status queue"); everything else -- ARP, ICMP, discovery/control on the
-// LAN, anything unrelated -- still reaches the kernel netdev, which stays up.
-// TX frames are built in mbufs and sent by a TX lcore, which also polls the
-// status queue and hands each status payload to the TX streamer.
+// (the FPGA's status packets, Protocol §7: TX status and, TTL revision 2, the
+// TTL status packets) into one more queue (queue nports, the "status queue");
+// everything else -- ARP, ICMP, discovery/control on the LAN, anything
+// unrelated -- still reaches the kernel netdev, which stays up.
+// TX frames are built in mbufs and sent by a TX lcore. The status queue has
+// exactly one poller at any time (rfsoc_status.hpp): on a device with TTL
+// inputs the device-level status thread (start_status) from make() to the
+// device's close, except while a TX session runs, whose lcore takes it over
+// (TTL packets into the TTL ring, the rest to the TX streamer) and hands it
+// back; without a status service the TX lcore installs the flow itself and
+// polls it while the session runs.
 //
 // The RX lcores copy each UDP payload into the per-port SPSC rings of the RX
 // streamer, and the TX streamer builds its packets straight into mbuf
@@ -21,6 +27,7 @@
 #include <atomic>
 
 #include "rfsoc_common.hpp"
+#include "rfsoc_status.hpp"
 #include <memory>
 #include <string>
 #include <vector>
@@ -162,21 +169,20 @@ struct tx_endpoint
     //! released back to back; a warm process never did). 0 = off.
     size_t warmup_pkts = 0;
 };
-//! Receives the TX status packets. Called on the TX lcore, so it must not
-//! block (no mutex a sleeping thread may hold).
-class tx_status_sink
-{
-public:
-    virtual ~tx_status_sink() = default;
-    //! one UDP payload sent to <src_ip>:<status_port>
-    virtual void on_status(const uint8_t* payload, uint32_t len) = 0;
-};
+//! Receives the TX status packets (every §7 payload sent to <src_ip>:<status
+//! port> that is not a TTL status packet). Called on the TX lcore, so it must
+//! not block (no mutex a sleeping thread may hold).
+using tx_status_sink = status::tx_sink;
 //! TX: the caller writes UDP payloads into slot(i) and hands slots 0..n-1 to
 //! send(), which adds Ethernet/IPv4/UDP headers and queues them, in order, to
-//! the TX lcore. With a status sink, an rte_flow rule steers UDP to
-//! ep.status_port into the status queue and the TX lcore feeds every packet
-//! there to the sink. Destroying it sends what is queued (bounded), stops
-//! the lcore and removes the rule.
+//! the TX lcore. With a status sink the TX lcore polls the status queue: the
+//! device's (start_status: ep.status_port must be its async port, and the
+//! status thread hands the queue over -- a handover that does not complete
+//! within 1 s is an error, the session is not started), else its own
+//! rte_flow rule steering UDP to ep.status_port there. Destroying it sends
+//! what is queued (bounded), stops the lcore and hands the queue back to the
+//! status thread (TTL packets in it stay for the thread), or removes its own
+//! rule.
 class tx_session
 {
 public:
@@ -212,6 +218,39 @@ std::unique_ptr<tx_session> start_tx(const port_sptr& p,
     size_t nslots,
     size_t max_payload,
     tx_status_sink* status = nullptr);
+
+//! The device-level status queue (TX status and TTL status packets): an rte_flow rule
+//! steering UDP to <host_ip>:<async_port> into the status queue for the
+//! device's whole life, and a status thread that polls it while no TX
+//! session does, and is always the consumer of the TTL ring (every TTL status
+//! packet, whoever polled it, goes to consumer->on_ttl on this thread). Idle
+//! it naps nap_us between polls (after any packet it polls without a nap for
+//! spin_us). A port reconfiguration (more RX queues) parks it, moves the flow
+//! to the new status queue and resumes it.
+class status_service
+{
+public:
+    virtual ~status_service() = default;
+    //! stop the thread, remove the rule (the device's close; idempotent)
+    virtual void stop() = 0;
+    //! "key=value;..." counters: the poller (pkts, ttl, tx, no_tx, bad), the
+    //! ring (overflow packets / events, queued), the handovers, the NIC
+    //! (status queue packets and errors, port imissed and rx_nombuf since
+    //! start), the owner and the queue
+    virtual std::string stats() = 0;
+    virtual uint16_t async_port() const = 0;
+};
+struct status_opts
+{
+    double nap_us  = 50.0;   // device arg ttl_status_nap_us
+    double spin_us = 1000.0; // device arg ttl_status_spin_us
+    size_t ring    = 4096;   // TTL ring slots
+};
+std::shared_ptr<status_service> start_status(const port_sptr& p,
+    const std::string& host_ip,
+    uint16_t async_port,
+    status::ttl_consumer* consumer,
+    const status_opts& opts);
 
 //! The FPGA data MAC for DPDK TX, first match of: `override` (device arg
 //! data_mac=), the kernel neighbour table (/proc/net/arp, filled by the

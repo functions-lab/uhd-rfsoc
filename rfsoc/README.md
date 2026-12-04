@@ -102,7 +102,7 @@ From the top of the checkout:
 ```sh
 ./run_daemon.sh          # returns once it serves (~20 s: bitstream, clocks, MTS, 100G link)
 ./run_daemon.sh status   # running? which build and rate
-./run_daemon.sh log      # follow /tmp/uhd_daemon.log
+./run_daemon.sh log      # follow its log (/tmp/uhd_daemon<checkout path, / -> _>.log)
 ./run_daemon.sh stop     # also: restart, fg (foreground, Ctrl-C stops)
 ```
 
@@ -124,7 +124,14 @@ pull leaves them alone.
 ## If it does not serve
 
 `./run_daemon.sh` prints the daemon's last line. The full log is
-`/tmp/uhd_daemon.log`, its console output `/tmp/uhd_daemon.out`.
+`/tmp/uhd_daemon<checkout path, / -> _>.log` (`./run_daemon.sh status`
+names it), its console output the same with `.out`.
+
+`run_daemon.sh` acts only on the daemon its own checkout started (its
+`rfsoc/server/uhd_rfsoc_daemon.py` by absolute path, the pid in
+`.run_daemon.pid`): `stop` never touches another checkout's daemon or the
+systemd unit's, and `start` refuses while one runs (they would share the
+FPGA): `status` lists them.
 
 | message | fix |
 |---|---|

@@ -19,3 +19,6 @@ rfsoc/server/uhd_rfsoc.conf
 
 # the top-level agent / contributor notes: kept locally, not published
 /AGENTS.md
+
+# run_daemon.sh: the pid of this checkout's daemon
+/.run_daemon.pid

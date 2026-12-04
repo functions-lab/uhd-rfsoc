@@ -9,6 +9,7 @@
 #include "rfsoc_pool.hpp"
 #include "rfsoc_rx_streamer.hpp"
 #include "rfsoc_tx_streamer.hpp"
+#include "rfsoc_ttl.hpp"
 #include <uhd/device.hpp>
 #include <uhd/property_tree.hpp>
 #include <uhd/types/ranges.hpp>
@@ -21,12 +22,18 @@
 #include <uhd/usrp/mboard_eeprom.hpp>
 #include <uhd/usrp/subdev_spec.hpp>
 #include <uhd/utils/static.hpp>
+#include <arpa/inet.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <cstring>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <complex>
+#include <condition_variable>
+#include <deque>
 #include <fstream>
 #include <pthread.h>
 #include <sched.h>
@@ -416,7 +423,336 @@ private:
     //! device arg pps_emulation (default 1): no PPS input exists; 0 makes the
     //! PPS calls throw instead of emulating them
     bool _pps_emulation = true;
+
+    //! TTL event inputs (info ttl=N, ttl_carrier=status). The FPGA sends
+    //! the events in TTL status packets (rfsoc_ttl.hpp) to the device's async
+    //! port, whatever the streams do. The device's status service (DPDK, from
+    //! make() to the close) polls that queue -- its thread, or a TX streamer's
+    //! lcore while one runs -- and its thread hands every TTL packet to
+    //! _ttl_cons below, which validates, accounts and queues the events; tree
+    //! reads under mb/ttl/ take them.
+    int _ttl_n = 0;
+    std::string _ttl_why; //!< why the inputs the daemon reports are not used (info)
+    struct ttl_cons : status::ttl_consumer
+    {
+        rfsoc_device* self = nullptr;
+        void on_ttl(const status::ttl_slot& s) override
+        {
+            self->_on_ttl(s);
+        }
+    } _ttl_cons;
+    void _on_ttl(const status::ttl_slot& s);
+    std::shared_ptr<dpdk::status_service> _status_svc;
+    uint32_t _fpga_ip_be = 0;
+    std::mutex _ttl_mutex; //!< the tracker, the counters and the dump below
+    ttl::event_queue _ttl_q; //!< received, not yet read (bounded)
+    ttl::tracker _ttl_trk;
+    uint64_t _ttl_foreign = 0; //!< TTL status packets not from this FPGA / not of this build
+    double _ttl_wait      = 0.0; //!< mb/ttl/wait_timeout
+    std::string _ttl_dst;        //!< "status ip mac port" as subscribed
+    //! the FPGA's counters when the subscribe was answered: records it had
+    //! discarded while not subscribed (get_ttl discarded=), TTL status packets
+    //! it had sent (ttl_pkts=)
+    std::string _ttl_disc0 = "?", _ttl_pkts0 = "?";
+    //! ... and its TTL_EPOCH (udp_player's tx_clk resets: ttl_pkts and
+    //! discarded restart at 0 at each; "0" = an image without the epoch counter, unknown)
+    std::string _ttl_epoch0 = "?";
+    FILE* _ttl_dump = nullptr; //!< UHD_RFSOC_TTL_DUMP=<file>
+    uint64_t _ttl_dumped = 0;
+    void _ttl_start();
+    void _ttl_stop_listener();
+    void _build_ttl();
+    //! Where the TTL inputs are (info ttl_pins=: pmod0 on a ZCU216 TTL
+    //! image, pmod1 on older ones; ttl::input_pins) and the timed TTL
+    //! outputs (info ttl_out=N, PMOD1_0..N-1), mb/ttl_out/
+    std::string _ttl_pins = "none";
+    int _ttl_out_n        = 0;
+    void _build_ttl_out();
 };
+
+// ---- TTL status packets (rfsoc_ttl.hpp) --------------------------------------
+// UHD_RFSOC_TTL_DUMP=<file>: every TTL status packet the status thread takes
+// from the ring, as received, appended to <file>: per packet a 24-byte
+// little-endian record header -- u32 magic 0x31445454 ("TTD1"), u32 flags
+// (bit 0: rejected = foreign), i64 host_ns, u32 IPv4 source (network order),
+// u16 UDP source port, u16 payload bytes kept -- then the payload bytes
+// (host/tools/ttl_check.py --raw-dump reads it).
+static constexpr uint32_t kTtlDumpMagic = 0x31445454u;
+
+void rfsoc_device::_on_ttl(const status::ttl_slot& sl)
+{
+    // only the FPGA's data IP / the status source port, a packet of this build's N
+    ttl::frame f;
+    const bool ours = sl.src_ip_be == _fpga_ip_be and sl.src_port == kStatusSrcPort
+                      and sl.wire_len == ttl::kPayloadBytes and ttl::parse(sl.pay, sl.len, f, _ttl_n);
+    std::lock_guard<std::mutex> l(_ttl_mutex);
+    if (_ttl_dump) {
+        uint8_t h[24];
+        auto put = [&h](size_t o, uint64_t v, int n) {
+            for (int i = 0; i < n; i++)
+                h[o + i] = uint8_t(v >> (8 * i));
+        };
+        put(0, kTtlDumpMagic, 4);
+        put(4, ours ? 0 : 1, 4);
+        put(8, uint64_t(sl.host_ns), 8);
+        std::memcpy(h + 16, &sl.src_ip_be, 4);
+        put(20, sl.src_port, 2);
+        put(22, sl.len, 2);
+        if (std::fwrite(h, 1, sizeof(h), _ttl_dump) == sizeof(h)
+            and std::fwrite(sl.pay, 1, sl.len, _ttl_dump) == sl.len)
+            _ttl_dumped++;
+    }
+    if (not ours) {
+        _ttl_foreign++;
+        return;
+    }
+    if (not _ttl_trk.add(f))
+        return; // a duplicate packet
+    for (size_t k = 0; k < f.n; ++k) {
+        f.ev[k].host_ns = sl.host_ns;
+        _ttl_q.push(f.ev[k]);
+    }
+}
+
+void rfsoc_device::_ttl_start()
+{
+    const local_iface ifc = _st->host_data_iface();
+    in_addr fpga{};
+    if (::inet_pton(AF_INET, _st->data_ip.c_str(), &fpga) != 1)
+        throw uhd::value_error("rfsoc: bad FPGA data IP " + _st->data_ip);
+    _fpga_ip_be = fpga.s_addr;
+    if (_st->args.has_key("ttl_port"))
+        ZLOG_WARN("Device arg ttl_port is obsolete and ignored: the TTL events travel in status "
+                  "packets to the device's async port (async_port=, now " << _st->async_port << ")");
+    if (const char* dump = std::getenv("UHD_RFSOC_TTL_DUMP")) {
+        _ttl_dump = std::fopen(dump, "ab");
+        if (not _ttl_dump) {
+            ZLOG_WARN("UHD_RFSOC_TTL_DUMP=" << dump << ": " << strerror(errno) << " -- no raw dump");
+        } else {
+            ZLOG_INFO("TTL: every TTL status packet received is appended to " << dump);
+        }
+    }
+    _ttl_cons.self = this;
+    // the poller first, then the subscribe: from the first packet on, every
+    // TTL status packet has a poller (events before the subscribe are
+    // discarded by the FPGA and counted there, get_ttl discarded=)
+    dpdk::status_opts o;
+    o.nap_us  = parse_double(_st->args.get("ttl_status_nap_us", "50"), "ttl_status_nap_us");
+    o.spin_us = parse_double(_st->args.get("ttl_status_spin_us", "1000"), "ttl_status_spin_us");
+    _status_svc = dpdk::start_status(_st->dpdk, ifc.ip, _st->async_port, &_ttl_cons, o);
+    _ttl_dst = "status " + ifc.ip + " " + ifc.mac + " " + std::to_string(_st->async_port);
+    _st->ctrl->call("ttl_subscribe " + _ttl_dst);
+    _st->ttl_subscribed = true;
+    try {
+        const auto t = parse_kv(_st->ctrl->call("get_ttl"));
+        _ttl_disc0   = t.get("discarded", "?");
+        _ttl_pkts0   = t.get("ttl_pkts", "?");
+        _ttl_epoch0  = t.get("epoch", "?");
+    } catch (const std::exception&) {
+    }
+    ZLOG_INFO("TTL: " << _ttl_n << " event inputs; the FPGA sends their events in TTL status packets "
+                      "over the 100G link to the async port "
+                      << ifc.ip << ":" << _st->async_port << " (" << ifc.mac << "), polled by the "
+                      << "status thread or a TX streamer's lcore; " << _ttl_disc0
+                      << " event(s) discarded by the FPGA before this subscribe");
+}
+
+void rfsoc_device::_ttl_stop_listener()
+{
+    if (_status_svc) {
+        _status_svc->stop();
+        _status_svc.reset();
+    }
+    _st->ttl_subscribed = false;
+    _ttl_q.stop();
+    std::lock_guard<std::mutex> l(_ttl_mutex);
+    if (_ttl_dump) {
+        std::fclose(_ttl_dump);
+        _ttl_dump = nullptr;
+    }
+}
+
+void rfsoc_device::_build_ttl()
+{
+    const fs_path t = "/mboards/0/ttl";
+    auto ctrl       = _st->ctrl;
+    auto get        = [ctrl] { return parse_kv(ctrl->call("get_ttl")); };
+    auto geti       = [get](const std::string& k) { return int(parse_ll(get().get(k, "0"), "get_ttl " + k)); };
+    _tree->create<int>(t / "num_inputs").set(_ttl_n);
+    // the inputs' connector, input i = <pins>_i: "pmod0" (ZCU216: eight TTL
+    // inputs) or "pmod1" (older images)
+    _tree->create<std::string>(t / "pins").set(_ttl_pins);
+    // the edges each input timestamps: bit i = input i (rise + fall = both)
+    _tree->create<int>(t / "rise")
+        .set_coercer([ctrl, geti](int m) {
+            return int(parse_ll(ctrl->call_tokens("set_ttl " + std::to_string(m) + " "
+                                                  + std::to_string(geti("fall"))).at(0), "set_ttl"));
+        })
+        .set_publisher([geti] { return geti("rise"); });
+    _tree->create<int>(t / "fall")
+        .set_coercer([ctrl, geti](int m) {
+            return int(parse_ll(ctrl->call_tokens("set_ttl " + std::to_string(geti("rise")) + " "
+                                                  + std::to_string(m)).at(1), "set_ttl"));
+        })
+        .set_publisher([geti] { return geti("fall"); });
+    // the FPGA's test square wave on the inputs of test_mask, toggling every
+    // test_half_beats beats (one beat = info beat_slots ticks)
+    _tree->create<int>(t / "test_mask")
+        .set_coercer([ctrl, geti](int m) {
+            return int(parse_ll(ctrl->call_tokens("set_ttl_test " + std::to_string(m) + " "
+                                                  + std::to_string(geti("test_half"))).at(0), "set_ttl_test"));
+        })
+        .set_publisher([geti] { return geti("test"); });
+    _tree->create<int>(t / "test_half_beats")
+        .set_coercer([ctrl, geti](int h) {
+            return int(parse_ll(ctrl->call_tokens("set_ttl_test " + std::to_string(geti("test")) + " "
+                                                  + std::to_string(h)).at(1), "set_ttl_test"));
+        })
+        .set_publisher([geti] { return geti("test_half"); });
+    _tree->create<int>(t / "gap")
+        .set_coercer([ctrl](int g) {
+            return int(parse_ll(ctrl->call_tokens("set_ttl_gap " + std::to_string(g)).at(0), "set_ttl_gap"));
+        })
+        .set_publisher([geti] { return geti("gap"); });
+    _tree->create<int>(t / "levels").set_publisher([geti] { return geti("levels"); });
+    _tree->create<std::string>(t / "counts").set_publisher([get] { return get().get("counts", ""); });
+    // the active inputs (get_ttl active=): bit i = input i's count moved
+    // within the last 2 s (seen by a get_ttl read) -- with its edges enabled (rise /
+    // fall); -1: a daemon without it. edge_age_ms: per input, ms since the
+    // daemon last saw its count move ("-": never)
+    _tree->create<int>(t / "active").set_publisher([get] {
+        return int(parse_ll(get().get("active", "-1"), "get_ttl active"));
+    });
+    _tree->create<std::string>(t / "edge_age_ms").set_publisher([get] {
+        return get().get("edge_age_ms", "");
+    });
+    // the daemon's get_ttl reply as it is (configuration and FPGA counters)
+    _tree->create<std::string>(t / "fpga_status").set_publisher([ctrl] { return ctrl->call("get_ttl"); });
+    // what this host received and what it can tell it missed
+    _tree->create<std::string>(t / "stats").set_publisher([this] {
+        // the service's counters first, NOT under _ttl_mutex: they take the
+        // DPDK lock, which a TX start or a port reconfiguration holds while
+        // it waits for the status thread -- and that thread takes
+        // _ttl_mutex for every packet
+        const std::string svc = _status_svc ? ";" + _status_svc->stats() : std::string();
+        std::lock_guard<std::mutex> l(_ttl_mutex);
+        if (_ttl_dump) // whoever reads the counters can read the dump up to them
+            std::fflush(_ttl_dump);
+        const auto& k = _ttl_trk;
+        std::string em;
+        for (int i = 0; i < _ttl_n; i++)
+            em += (i ? "," : "") + std::to_string(k.edges_missed[i]);
+        return "frames=" + std::to_string(k.frames) + ";events=" + std::to_string(k.events)
+               + ";missed=" + std::to_string(k.events_missed) + ";fpga_drops=" + std::to_string(k.fpga_drops)
+               + ";lost_at_reset=" + std::to_string(k.lost_at_reset)
+               + ";lost_in_transit=" + std::to_string(k.lost_in_transit)
+               + ";frames_lost=" + std::to_string(k.frames_lost) + ";duplicates=" + std::to_string(k.duplicates)
+               + ";link_resets=" + std::to_string(k.link_resets) + ";restarts=" + std::to_string(k.restarts)
+               + ";time_base_changes=" + std::to_string(k.time_base_changes)
+               + ";holds=" + std::to_string(k.holds)
+               + ";queue_overflow=" + std::to_string(_ttl_q.overflow)
+               + ";queued=" + std::to_string(_ttl_q.size()) + ";edges_missed=" + em
+               + ";foreign=" + std::to_string(_ttl_foreign)
+               + ";fpga_discarded_at_subscribe=" + _ttl_disc0 + ";fpga_ttl_pkts_at_subscribe=" + _ttl_pkts0
+               + ";fpga_ttl_epoch_at_subscribe=" + _ttl_epoch0
+               + ";dumped=" + std::to_string(_ttl_dumped) + ";dst=" + _ttl_dst
+               // the poller and the NIC (the evidence chain)
+               + svc;
+    });
+    _tree->create<double>(t / "wait_timeout")
+        .set_coercer([this](double s) { return _ttl_wait = std::max(0.0, s); })
+        .set(0.0);
+    // every queued event, oldest first; blocks up to wait_timeout for one:
+    // "ticks,index,edges,levels,host_ns,session,gen,holds;..."
+    _tree->create<std::string>(t / "events").set_publisher([this] { return _ttl_q.take(_ttl_wait); });
+    // the daemon's time base table (get_ttl time_bases): "session:gen:tick_rate:
+    // cause:ticks,..." -- an event's seconds = ticks / tick_rate of its
+    // (session, gen); read it again for a generation not listed yet
+    _tree->create<std::string>(t / "time_bases").set_publisher([get] { return get().get("time_bases", ""); });
+    // the daemon's TTL holds (the inputs not watched while the converter
+    // clock changed): "session:holds:gen:ticks:gen:ticks,..." -- the hold
+    // began after the first (ticks, gen) and ended before the second
+    _tree->create<std::string>(t / "hold_log").set_publisher([get] { return get().get("hold_log", ""); });
+}
+
+// The timed TTL outputs, output i = PMOD1_i (ZCU216). Every
+// node is a daemon command; a daemon ERR is a uhd::runtime_error. Times are
+// device ticks (the timekeeper's: get_time, the TTL input stamps).
+void rfsoc_device::_build_ttl_out()
+{
+    namespace o     = ttl::out;
+    const fs_path t = "/mboards/0/ttl_out";
+    auto ctrl       = _st->ctrl;
+    auto status     = [ctrl] {
+        o::status st;
+        const std::string body = ctrl->call(o::status_cmd());
+        if (not o::parse_status(body, st))
+            throw uhd::runtime_error("rfsoc: get_ttl_out: unexpected reply '" + body + "'");
+        return st;
+    };
+    _tree->create<int>(t / "num_outputs").set(_ttl_out_n);
+    _tree->create<std::string>(t / "pins").set("pmod1");
+    // output enable: bit i = output i driven (0: high-Z, the reset state)
+    _tree->create<int>(t / "enable")
+        .set_coercer([ctrl](int m) {
+            return int(parse_ll(ctrl->call_tokens(o::enable_cmd(unsigned(m))).at(0), "ttl_out_enable"));
+        })
+        .set_publisher([status] { return int(status().oe); });
+    // the levels the outputs drive (bit i = output i), and the pins read back
+    _tree->create<int>(t / "levels").set_publisher([status] { return int(status().levels); });
+    _tree->create<int>(t / "pins_read").set_publisher([status] { return int(status().pins); });
+    // now, untimed: "mask value" (mask's outputs take value's bits); reads
+    // back the levels after it
+    _tree->create<std::string>(t / "set").set_coercer([ctrl](const std::string& v) {
+        std::istringstream is(v);
+        unsigned long long m = 256, val = 256;
+        is >> m >> val;
+        if (is.fail() or m > 255 or val > 255)
+            throw uhd::value_error("rfsoc: mb/ttl_out/set '" + v + "': want \"mask value\" (0..255 each)");
+        return trim(ctrl->call(o::set_cmd(unsigned(m), unsigned(val))));
+    });
+    // timed: "ticks,mask,value ..." (T non-decreasing; one atomic batch,
+    // ttl_out_seq -- one event: ttl_out_at); reads back the daemon's reply
+    // ("[n=<k> ]queued=<n> free=<n>")
+    _tree->create<std::string>(t / "at").set_coercer([ctrl](const std::string& v) {
+        std::vector<o::event> ev;
+        try {
+            ev = o::parse_events(v);
+        } catch (const std::invalid_argument& e) {
+            throw uhd::value_error(std::string("rfsoc: mb/ttl_out/at: ") + e.what());
+        }
+        return trim(ctrl->call(ev.size() == 1 ? o::at_cmd(ev[0]) : o::seq_cmd(ev)));
+    });
+    // a pulse: "ticks mask width" (high at ticks, low width ticks later)
+    _tree->create<std::string>(t / "pulse").set_coercer([ctrl](const std::string& v) {
+        std::istringstream is(v);
+        unsigned long long tk = 0, m = 256, w = 0;
+        is >> tk >> m >> w;
+        if (is.fail() or m > 255 or w == 0)
+            throw uhd::value_error("rfsoc: mb/ttl_out/pulse '" + v + "': want \"ticks mask width\"");
+        return trim(ctrl->call(o::pulse_cmd(tk, unsigned(m), w)));
+    });
+    // write anything: every queued event discarded (FLUSHED counts them)
+    _tree->create<int>(t / "flush").set_coercer([ctrl](int v) {
+        ctrl->call(o::flush_cmd());
+        return v;
+    });
+    // late events (their beat had begun): "drop" (default) or "apply_late"
+    _tree->create<std::string>(t / "mode")
+        .set_coercer([ctrl](const std::string& m) {
+            if (m != "drop" and m != "apply_late")
+                throw uhd::value_error("rfsoc: mb/ttl_out/mode '" + m + "': drop | apply_late");
+            return trim(ctrl->call(o::mode_cmd(m == "apply_late")));
+        })
+        .set_publisher([status] { return status().mode; });
+    // the queue: queued, free, depth; executed / late counters
+    _tree->create<int>(t / "queued").set_publisher([status] { return int(status().queued); });
+    _tree->create<int>(t / "free").set_publisher([status] { return int(status().free); });
+    // T to pin: d_out_beats x beat_ticks (+ the output flop and level shifter)
+    _tree->create<int>(t / "latency_ticks").set_publisher([status] { return int(status().latency_ticks); });
+    // the daemon's get_ttl_out reply as it is
+    _tree->create<std::string>(t / "status").set_publisher([ctrl] { return ctrl->call(o::status_cmd()); });
+}
 
 rfsoc_device::rfsoc_device(const device_addr_t& args)
 {
@@ -452,6 +788,27 @@ rfsoc_device::rfsoc_device(const device_addr_t& args)
                                      "--data-ip), and no data_ip= device arg was given");
         _st->data_mac  = info.get("data_mac", "");
         _st->apply_info(info); // tick rate, beat, spp, mtu, §10 formats, §11 bf/rbf
+        // TTL inputs: absent = none; inputs whose events this host cannot receive
+        // (a revision-1 daemon: event frames) are not used, with a warning
+        _ttl_n  = ttl::usable_inputs(info.get("ttl", "0"), info.get("ttl_carrier", ""), _ttl_why);
+        if (not _ttl_why.empty())
+            ZLOG_WARN("TTL: " << _ttl_why << " -- the TTL nodes are not created");
+        // the TTL inputs' pins (a daemon without ttl_pins=: PMOD1 on a ZCU216
+        // with inputs) and the timed outputs (absent = none)
+        _ttl_pins = ttl::input_pins(info.get("ttl_pins", ""), info.get("product", "zcu216"),
+                                    int(parse_ll(info.get("ttl", "0"), "info ttl")));
+        _ttl_out_n = int(parse_ll(info.get("ttl_out", "0"), "info ttl_out"));
+        if (_ttl_out_n < 0 or _ttl_out_n > 8)
+            throw uhd::runtime_error("rfsoc: the daemon reports ttl_out=" + std::to_string(_ttl_out_n)
+                                     + " (0..8)");
+        // the device's async port (the FPGA's status destination)
+        {
+            const long long rp = parse_ll(args.get("recv_port", std::to_string(kRecvPortBase)), "recv_port");
+            const long long ap = parse_ll(args.get("async_port", std::to_string(rp + kAsyncOffset)), "async_port");
+            if (ap < 1 or ap > 65535)
+                throw uhd::value_error("rfsoc: async_port " + std::to_string(ap) + " out of range");
+            _st->async_port = uint16_t(ap);
+        }
         if (_st->tick_rate <= 0.0)
             throw uhd::runtime_error("rfsoc: daemon reports no tick_rate");
         // §3: the format the client streams in, declared with set_rx_rate
@@ -511,6 +868,9 @@ rfsoc_device::rfsoc_device(const device_addr_t& args)
                             << (_st->rbf ? ", RX beamformer" : "")
                             << (_st->pool ? ", conversion pool: " + _st->pool->desc() : ""));
     } catch (...) {
+        // listener threads started by _build_tree: a joinable std::thread
+        // member left behind by a failed constructor would terminate()
+        _ttl_stop_listener();
         try {
             _st->ctrl->call("unclaim");
         } catch (...) {
@@ -579,6 +939,16 @@ rfsoc_device::~rfsoc_device()
         s->shutdown();
     for (auto& s : tx)
         s->shutdown();
+    // TTL: nothing more sent, then the status service (its thread and rule)
+    // goes -- before the port it polls
+    if (_status_svc) {
+        try {
+            _st->ctrl->call("ttl_subscribe off");
+        } catch (const std::exception& e) {
+            ZLOG_DEBUG("ttl_subscribe off failed: " << e.what());
+        }
+    }
+    _ttl_stop_listener();
     // DPDK: the streamers' sessions are gone; this stops the port (flows and
     // queues released; the kernel netdev is unaffected). The EAL stays up for
     // the next make() in this process and is cleaned up at exit.
@@ -908,6 +1278,29 @@ void rfsoc_device::_build_tree(const device_addr_t& info)
             .set(usrp::subdev_spec_t(spec));
     }
     _build_bf();
+    // the timed TTL outputs need no status service: their nodes do not
+    // depend on the TTL inputs' below
+    if (_ttl_out_n > 0)
+        _build_ttl_out();
+    // the TTL nodes and the status service, on a build with TTL inputs
+    if (_ttl_n > 0) {
+        try {
+            _ttl_start();
+            _build_ttl();
+        } catch (const uhd::value_error&) {
+            throw;
+        } catch (const std::exception& e) {
+            ZLOG_WARN("TTL: " << _ttl_n << " event inputs, but no TTL status packets: " << e.what()
+                              << " -- the TTL nodes are not created");
+            if (_st->ttl_subscribed) {
+                try {
+                    _st->ctrl->call("ttl_subscribe off");
+                } catch (...) {
+                }
+            }
+            _ttl_stop_listener();
+        }
+    }
 }
 
 // Protocol §3: a carrier beyond the first Nyquist zone (0 .. fs/2) is tuned

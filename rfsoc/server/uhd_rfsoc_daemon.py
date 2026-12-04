@@ -280,6 +280,10 @@ def build_argparser() -> argparse.ArgumentParser:
                     help="directory containing rfsoc_lib/ [searched upward]")
     hw.add_argument("--allow-unlocked", action="store_true",
                     help="serve even if a converter tile clock is not good")
+    hw.add_argument("--keep-ttl-out", action="store_true", default=False,
+                    help="timed TTL outputs (ZCU216 TTL builds: PMOD1): keep their levels and OE at "
+                         "claim end, a new claim and daemon exit (queued events are flushed all the same); "
+                         "default: levels 0, OE 0, every pin high-Z [config keep_ttl_out, else no]")
     hw.add_argument("--nco-phase-reset", choices=("all", "tuned", "off"), default="all",
                     help="after NCO changes, reset the NCO phase of every streamed "
                          "channel of that direction (all), of the retuned ones "
@@ -335,6 +339,7 @@ def make_backend(args, board):
                      allow_unlocked=args.allow_unlocked,
                      rx_freq=args.rx_freq, tx_freq=args.tx_freq,
                      nco_phase_reset=args.nco_phase_reset,
+                     keep_ttl_out=args.keep_ttl_out,
                      rx_chain_grace_s=args.chain_grace_ms / 1e3,
                      clock_source=args.clock_source,
                      **link_opts(args))
@@ -360,6 +365,13 @@ def main(argv=None) -> int:
         log.error("%s", e)
         return 2
     log.info("clock source: %s (%s)", args.clock_source, cs_from)
+    try:
+        args.keep_ttl_out, ko_from = board_config.keep_ttl_out(args.keep_ttl_out, config=args.config)
+    except board_config.ConfigError as e:
+        log.error("%s", e)
+        return 2
+    log.info("TTL outputs at claim end / exit: %s (%s)",
+             "levels and OE kept" if args.keep_ttl_out else "levels 0, OE 0 (high-Z)", ko_from)
     log.info("addresses: management = the address each request arrives on%s; %s",
              f" (overridden: {args.mgmt_ip})" if args.mgmt_ip else "", how)
     if os.geteuid() != 0:

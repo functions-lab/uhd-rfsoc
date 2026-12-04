@@ -20,10 +20,12 @@ Build and use: `../README.md`. Internals, device arguments and limitations:
 |---|---|
 | `rfsoc_common.hpp` | the Protocol constants, the control client, and `dev_state`: what the device and its streamers share (rate, tick rate, formats, the DPDK port, the worker pools) |
 | `rfsoc_util.cpp` | string and CPU-list helpers, the TCP control client, UDP discovery, interface / route lookup |
-| `rfsoc_device.cpp` | `uhd::device`: find / make, claim, the property tree that `multi_usrp` walks, CPU placement of the application, the beamformer nodes and user registers |
+| `rfsoc_device.cpp` | `uhd::device`: find / make, claim, the property tree that `multi_usrp` walks, CPU placement of the application, the beamformer nodes and user registers, the TTL status service's consumer and the TTL nodes |
+| `rfsoc_ttl.hpp` | the TTL status packets: parser, loss accounting, event queue, the `info` revision gate, standard C++ only |
+| `rfsoc_status.hpp` | the status queue without DPDK (Protocol §7): the dispatch predicate (TTL / TX), the TTL ring, the one-poller handover (`queue_owner`), one poll round; standard C++ only, so `rfsoc_ttl_check` tests what ships |
 | `rfsoc_rx_streamer.*` | `rx_streamer`: packet ordering and gap detection, stream-command bookkeeping (§4a), trimming, de-interleave and conversion into the application's buffers |
 | `rfsoc_tx_streamer.*` | `tx_streamer`: packets built straight into NIC buffers, timed starts, flow control, async events |
-| `rfsoc_dpdk.*` | the data plane: DPDK setup, the RX cores, the TX core with the status queue, the default CPU layout |
+| `rfsoc_dpdk.*` | the data plane: DPDK setup, the RX cores, the TX core, the status queue and the device's status service (TTL builds), the default CPU layout |
 | `rfsoc_otw.*` | the over-the-wire formats (§10): bytes per slot, granules, names |
 | `rfsoc_kernels.*` | the per-sample work: channel (de-)interleave fused with format conversion, in AVX-512, NEON and scalar code, all bit-identical |
 | `rfsoc_pool.*` | the pinned worker threads that large `recv()` / `send()` calls are split across |

@@ -103,7 +103,7 @@ target_link_options(uhd_rfsoc PRIVATE -Wl,--no-undefined)
 # rfsoc_kernel_check: the SIMD kernels against the scalar ones, bit for bit;
 # rfsoc_dram_bench: the same kernels and pool against DRAM at 100GbE rates,
 # with a thread standing in for the NIC's DMA.
-option(UHD_RFSOC_BUILD_BENCH "Build rfsoc_kernel_bench, rfsoc_kernel_check and (x86) rfsoc_dram_bench" ON)
+option(UHD_RFSOC_BUILD_BENCH "Build rfsoc_kernel_bench, rfsoc_kernel_check, rfsoc_ttl_check and (x86) rfsoc_dram_bench" ON)
 if(UHD_RFSOC_BUILD_BENCH)
     add_executable(rfsoc_kernel_bench tools/rfsoc_kernel_bench.cpp
         lib/rfsoc_kernels.cpp lib/rfsoc_pool.cpp lib/rfsoc_otw.cpp)
@@ -118,6 +118,15 @@ if(UHD_RFSOC_BUILD_BENCH)
     target_include_directories(rfsoc_kernel_check PRIVATE ${Boost_INCLUDE_DIRS})
     target_link_libraries(rfsoc_kernel_check PRIVATE ${UHD_LIBRARIES})
     target_compile_options(rfsoc_kernel_check PRIVATE -Wall -Wextra -Wno-unused-parameter -ffp-contract=off)
+    # rfsoc_ttl_check: the TTL status packet parser and loss accounting
+    # (lib/rfsoc_ttl.hpp) against a packet from the RTL
+    # simulation, and the status queue's dispatch / ring / handover
+    # (lib/rfsoc_status.hpp)
+    add_executable(rfsoc_ttl_check tools/rfsoc_ttl_check.cpp)
+    target_include_directories(rfsoc_ttl_check PRIVATE lib)
+    target_compile_options(rfsoc_ttl_check PRIVATE -Wall -Wextra)
+    find_package(Threads REQUIRED)
+    target_link_libraries(rfsoc_ttl_check PRIVATE Threads::Threads)
     # its stand-in NIC thread streams DRAM with 256-bit x86 non-temporal
     # intrinsics (built with -mavx2; the module's own kernels still pick
     # AVX-512 or scalar at run time): x86 only

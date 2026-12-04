@@ -71,7 +71,7 @@ FAILS=0
 
 load_build() { # <bitstream basename>: the daemon serving that build (run_daemon.sh
     # stops the running daemon, starts the new one and returns once it serves;
-    # its log is /tmp/uhd_daemon.log on the board)
+    # its log: ./run_daemon.sh status on the board names it)
     bssh "cd $BOARD_DIR && ./run_daemon.sh restart --bitstream $BOARD_DIR/rfsoc/server/$1.bit"
 }
 
