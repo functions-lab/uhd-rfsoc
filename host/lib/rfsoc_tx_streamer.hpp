@@ -267,6 +267,9 @@ private:
     bool _have_resume = false;   //!< a timed start carried to the next call
     uint64_t _resume_tsf = 0;
     std::atomic<bool> _broken{false}; //!< TX lcore: underflow/late seen
+    //! the latest TSF of those events: one before the burst in progress began
+    //! belongs to a burst already closed (stale)
+    std::atomic<uint64_t> _broken_tsf{0};
     uint64_t _realigns = 0, _late_starts = 0, _late_drop_samps = 0;
     //! TSF of the last late (TIME_ERROR) event: where a late burst really began
     std::atomic<uint64_t> _late_ev_tsf{0};
