@@ -73,7 +73,7 @@ yet and always runs on its own oscillator.
 ### 4. Put the bitstreams in `rfsoc/server/`
 
 From the PC, one command installs the prebuilt set. It asks the board for
-its type and PYNQ version, downloads only that set (15-55 MB, not every
+its type and PYNQ version, downloads only that set (20-70 MB, not every
 set) and copies it over:
 
 ```sh

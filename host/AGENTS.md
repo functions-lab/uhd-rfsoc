@@ -222,8 +222,8 @@ so a buffer is reused while it is still in L3 -- see both device args.
   doubles the memory traffic) and the duplex layout below.
 * **Where a 6-core host stops** (6 cores / 12 threads, one DIMM channel,
   the duplex layout below; strict 20 s runs of `benchmark/bench_strict.sh`,
-  both boards, every fs). One direction at a time is clean at every top
-  rate, apart from 16-channel sc12 RX at 96 Gb/s (85.7 % of the samples).
+  ZCU216 and RFSoC 4x2, every fs). One direction at a time is clean at every
+  top rate, apart from 16-channel sc12 RX at 96 Gb/s (85.7 % of the samples).
   Full duplex reaches the host's limit at about 80 Gb/s each way, sc8 and
   sc12 before sc16. Clean runs at 77-80 Gb/s each way: sc16 47 / 54,
   1-channel fc32 18 / 18, 2-channel fc32 3 / 12, sc8 14 / 33, sc12 13 / 33;
