@@ -27,7 +27,7 @@
 
 The board's FPGA streams I/Q samples to the host over a 100 GbE link, a daemon on the board takes control commands over the 1 GbE LAN, and a UHD device module on the host makes the two look like one USRP.
 
-<p align="center"><img src="docs/img/overview.png" alt="uhd-rfsoc architecture: the RFSoC board (PS daemon, FPGA fabric) and the host PC (UHD device module), joined by a 1 GbE control link and a 100 GbE data link" width="100%"></p>
+<p align="center"><img src="docs/img/overview.png" alt="uhd-rfsoc architecture: the RFSoC board (PS daemon, FPGA fabric) and the host PC (UHD device module), joined by a 1 GbE control link and a 100 GbE data link; in the FPGA a half-band DDC after the ADCs and a DUC before the DACs make the low sample rates" width="100%"></p>
 
 ## Features
 
@@ -223,8 +223,9 @@ uhd-rfsoc benchmark_rate --args type=rfsoc,channels=4,otw=sc8 --channels 0,1,2,3
   the first Nyquist zone column is where no zone filter is needed.
 - Rates below fs/40 (the first five on the ZCU216, six on the RFSoC 4x2 and the
   ZCU208: down to 1.875 MS/s; none on the ZCU111, whose Gen1 RFDC stops at
-  factor 8) come from the FPGA's own low-rate chains: FIR Compiler
-  half-band stages after the RF-ADC's ÷40 and before the RF-DAC's ×40, each
+  factor 8) come from the FPGA's own low-rate chains, the DDC and DUC of
+  the overview figure at the top: FIR Compiler half-band stages (÷2^k,
+  ×2^k) after the RF-ADC's ÷40 and before the RF-DAC's ×40, each
   passing 0.4 x the new rate flat (0.001 dB) and rejecting aliases by 88 dB.
   They are run-time rates of the same bitstreams (no reload); bitstreams
   built before the chains (uhd-rfsoc-bitstream v1.0) stop at fs/40.
