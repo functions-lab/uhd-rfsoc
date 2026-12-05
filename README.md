@@ -91,7 +91,7 @@ for the carrier's zone on the RF port.
 
 - **Board:** a ZCU216, RFSoC 4x2 or ZCU111 running PYNQ 2.7, 3.0 or 3.1 (a ZCU208: PYNQ 3.0 or 3.1) ([how to flash it](QUICK_START.md#before-you-start-pynq-on-the-sd-card)), on the LAN, with a QSFP28 100G cable to the host.
 - **Host:** Linux (x86_64 or aarch64) with a ConnectX-5, -6 or -7 100G NIC. Tested with UHD 4.6, DPDK 23.11 and GNU Radio 3.10.
-- **Bitstreams:** prebuilt for every board and each PYNQ version it supports in [uhd-rfsoc-bitstream](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases). The setup fetches the one set your board needs (15-55 MB).
+- **Bitstreams:** prebuilt for every board and each PYNQ version it supports in [uhd-rfsoc-bitstream](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases). The setup fetches the one set your board needs.
 
 ### 1. Set up the board and the host
 

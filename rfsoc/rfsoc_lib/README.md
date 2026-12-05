@@ -19,7 +19,7 @@ own and runs from it (the clock register files are found relative to it).
 | `clocks.py` | `clock_plan`: which clock register files a build needs; `program_clocks`: writes them |
 | `clk_wiz.py` | `ClkWiz`: retunes a Clocking Wizard at run time (the daemon's in-place rate change) |
 | `mts.py` | `MyMTS`: multi-tile synchronisation of the DAC and ADC tiles |
-| `gt_refclk.py` | the 8A34001 of the ZCU216 and ZCU208: status and programming of the 100G reference clock (156.25 MHz). Also a CLI: `python3 gt_refclk.py --status` |
+| `gt_refclk.py` | the 8A34001 of the ZCU216 and ZCU208: status and programming of the 100G reference clock (156.25 MHz; one register file for both, `xrfclk/ZCU216/gt_refclk_8a34001_156M25.txt`). Also a CLI: `python3 gt_refclk.py --status` |
 | `dsp/beamformer.py` | `Beamformer`: steering weights of a uniform linear array (Protocol §11); pure numpy |
 | `dsp/phase_search.py` | phase search for array calibration (`host/benchmark/phase_cal.py`); pure numpy |
 | `xrfclk/<board>/` | the clock chips' register files, one directory per board (`ZCU216`, `RFSoC4x2`, `ZCU208`, `ZCU111`) |

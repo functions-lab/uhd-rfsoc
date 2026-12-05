@@ -38,6 +38,19 @@ only caller of the bring-up; `README.md` maps the modules).
 - `clk_wiz.mmcm_exact` must give the same (D, M, O) the FPGA build's
   `v49_clk_exact` gives (`fpga/boards/`): a factor the MMCM cannot make
   exactly from the build's PL clock is not offered.
+- **Clock register files: every board has its directory, all tracked**
+  (`xrfclk/<Board.name>/`; a build whose pair is missing is skipped at the
+  daemon's scan):
+  - `ZCU216/`: both LMK04828 plans (plain and `_ext`), LMX2594 for fs 2500,
+    2400, 2457.6 (and 1638.4, which no build uses), and the 8A34001 file.
+  - `RFSoC4x2/`: both LMK04828 plans (plain and `_ext`), LMX2594 for fs
+    5000, 4800, 4915.2 (and 2457.6 / 1638.4, which no build uses).
+  - `ZCU208/`: the ZCU216's LMK04828 files (the same CLK104) and LMX2594
+    for fs 5000, 4800, 4915.2. No 8A34001 file of its own: `gt_refclk.py`
+    programs it from `ZCU216/gt_refclk_8a34001_156M25.txt`.
+  - `ZCU111/`: LMK04208 (not LMK04828) + LMX2594 for its two families (fs
+    4000, 3932.16). No `_ext` file: `Board.external_ref` is False and the
+    board runs on its own oscillator.
 - `gt_refclk.py` (ZCU216 and ZCU208; the RFSoC 4x2's and ZCU111's refclk
   is a fixed Si570):
   reads need no bus write; `program_gt_refclk` refuses a register file that
