@@ -27,7 +27,7 @@
 
 The board's FPGA streams I/Q samples to the host over a 100 GbE link, a daemon on the board takes control commands over the 1 GbE LAN, and a UHD device module on the host makes the two look like one USRP.
 
-<p align="center"><img src="docs/img/overview.png" alt="uhd-rfsoc architecture: the RFSoC board (PS daemon, FPGA fabric) and the host PC (UHD device module), joined by a 1 GbE control link and a 100 GbE data link; in the FPGA a half-band DDC after the ADCs and a DUC before the DACs make the low sample rates" width="100%"></p>
+<p align="center"><img src="docs/img/overview.png" alt="uhd-rfsoc architecture: the RFSoC board (PS daemon, FPGA fabric) and the host PC (UHD device module), joined by a 1 GbE control link and a 100 GbE data link." width="100%"></p>
 
 ## Features
 
