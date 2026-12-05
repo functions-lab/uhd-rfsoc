@@ -29,8 +29,11 @@ Design rules and board facts of the RFSoC 4x2 builds; the flow rules are in
   channel): the prebuilt sets stop there, and 2 x 2500 MS/s is the F2
   `ladder` build of `builds.txt`, which no set ships. At fs 4800 the same
   F2 row IS the template (2 x 2400 MS/s, sc8), as at fs 4915.2 (2 x 2457.6).
-  Making fs 5000 alike = `2 2 5000 template` in `builds.txt` and a new set
-  (it then loses RX fc32 at the lower rates, like the other two).
+  To serve it from the sets: ship the F2 build next to the F4 template
+  (the daemon keeps F4 for the rates both give, Protocol §8, so only 1666.67
+  and 2500 MS/s are added), or make F2 the template in `builds.txt` (one
+  file, but a 512-bit beat at every rate: no RX fc32, like the other two
+  fs). Not built in the current flow, so its timing is not known.
 - Channel map (the SMA ports PYNQ's base overlay uses): ch0 DAC s20 / ADC
   tile 2 (m20 I, m21 Q); ch1 DAC s00 / ADC tile 0 (m02 I, m03 Q)
   (`v49_channel_slices`; `rfsoc/server/boards.py`).
