@@ -193,7 +193,7 @@ uhd-rfsoc benchmark_rate --args type=rfsoc,channels=4,otw=sc8 --channels 0,1,2,3
 | | | | 8 | 300 / 480 / 600 | 1.88, 3.75, 7.5, 15, 30, 60, 100, 120, 150, 200, 240, 300, ${\color{orange}\textsf{400}}$, ${\color{orange}\textsf{480}}$, ${\color{red}\textsf{600}}$ |
 | | | | 16 | 150 / 240 / 300 | 1.88, 3.75, 7.5, 15, 30, 60, 100, 120, 150, ${\color{orange}\textsf{200}}$, ${\color{orange}\textsf{240}}$, ${\color{red}\textsf{300}}$ |
 | **RFSoC 4x2** | 5.0 | 0 .. 2500 | 1 | 2500 / 2500 / 2500 | 1.95, 3.91, 7.81, 15.62, 31.25, 62.5, 125, 208.33, 250, 312.5, 416.67, 500, 625, 833.33, 1000, 1250, 1666.67, 2500 |
-| | | | 2 | 1250 / 1666.67 / 2500 | 1.95, 3.91, 7.81, 15.62, 31.25, 62.5, 125, 208.33, 250, 312.5, 416.67, 500, 625, 833.33, 1000, 1250, ${\color{orange}\textsf{1666.67}}$, ${\color{red}\textsf{2500}}$ |
+| | | | 2 | 1250 / 1250 / 1250 | 1.95, 3.91, 7.81, 15.62, 31.25, 62.5, 125, 208.33, 250, 312.5, 416.67, 500, 625, 833.33, 1000, 1250 |
 | | 4.9152 | 0 .. 2457.6 | 1 | 2457.6 / 2457.6 / 2457.6 | **1.92**, **3.84**, **7.68**, **15.36**, **30.72**, **61.44**, **122.88**, 204.8, **245.76**, 307.2, 409.6, **491.52**, 614.4, 819.2, 983.04, 1228.8, 1638.4, 2457.6 |
 | | | | 2 | 1228.8 / 1638.4 / 2457.6 | **1.92**, **3.84**, **7.68**, **15.36**, **30.72**, **61.44**, **122.88**, 204.8, **245.76**, 307.2, 409.6, **491.52**, 614.4, 819.2, 983.04, 1228.8, ${\color{orange}\textsf{1638.4}}$, ${\color{red}\textsf{2457.6}}$ |
 | | 4.8 | 0 .. 2400 | 1 | 2400 / 2400 / 2400 | 1.88, 3.75, 7.5, 15, 30, 60, 120, 200, 240, 300, 400, 480, 600, 800, 960, 1200, 1600, 2400 |
@@ -233,6 +233,10 @@ Note:
 
 - **The OTW format is sc16 by default.** Pass the device argument `otw=sc8`
   or `otw=sc12` to ask for the type you want.
+- **RFSoC 4x2, 2 channels at 5.0 GS/s** stop at 1250 MS/s per channel: its
+  prebuilt bitstream is the sc16 one. 2 x 2500 MS/s in sc8 is a separate
+  fixed-rate build (`fpga/README.md`, `make BOARD=rfsoc4x2 ladder`); 4.9152
+  and 4.8 GS/s reach 2 x 2457.6 / 2400 MS/s with the prebuilt ones.
 - **ZCU208** is built and checked but not yet tested on a board.
 - **ZCU111** is a Gen1 RFSoC: each sample rate offers three per-channel rates
   (decimation 2, 4, 8), so 3932.16 MS/s gives the 3GPP rates 1966.08, 983.04

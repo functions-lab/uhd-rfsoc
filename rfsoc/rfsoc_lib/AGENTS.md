@@ -38,7 +38,8 @@ only caller of the bring-up; `README.md` maps the modules).
 - `clk_wiz.mmcm_exact` must give the same (D, M, O) the FPGA build's
   `v49_clk_exact` gives (`fpga/boards/`): a factor the MMCM cannot make
   exactly from the build's PL clock is not offered.
-- `gt_refclk.py` (ZCU216 only; the RFSoC 4x2's refclk is a fixed Si570):
+- `gt_refclk.py` (ZCU216 and ZCU208; the RFSoC 4x2's and ZCU111's refclk
+  is a fixed Si570):
   reads need no bus write; `program_gt_refclk` refuses a register file that
   would not give the target frequency, and is never run while the 100G
   link is in use (it restarts the GT refclk). The daemon programs it only

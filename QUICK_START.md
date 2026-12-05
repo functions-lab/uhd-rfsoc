@@ -87,7 +87,7 @@ and start the daemon:
 
 ```sh
 # on the PC: asks the board for its type and PYNQ version, downloads that
-# one set (15-55 MB) and copies it to the board
+# one set (20-70 MB) and copies it to the board
 rfsoc/get_bitstreams.sh xilinx@<board-ip>
 # on the board
 ./run_daemon.sh                             # returns once it serves (~20 s)

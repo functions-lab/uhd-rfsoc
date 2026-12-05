@@ -7,9 +7,9 @@
 #
 # Run on the PC, in a checkout of this repository. The prebuilt bitstreams
 # are the bitstreams/ submodule: one set per PYNQ version and board,
-# bitstreams/pynq<version>/<board>/, six sets and ~2 GB in all. A board uses
-# one. This fetches only that set (ZCU216 ~500 MB of files, ZCU208 / ZCU111 / RFSoC 4x2 less;
-# less over the network) at the commit this repository pins, and checks it
+# bitstreams/pynq<version>/<board>/, 11 sets and ~2.5 GB in all. A board uses
+# one. This fetches only that set (ZCU216 ~340 MB of files, the others
+# 140-275 MB; 20-70 MB over the network) at the commit this repository pins, and checks it
 # against its SHA256SUMS. Needs git >= 2.25 and no account: the bitstream
 # repository is public and fetched over https.
 #
