@@ -25,6 +25,12 @@ Design rules and board facts of the RFSoC 4x2 builds; the flow rules are in
 - Geometry rows (`v49_geometry`): 1ch S = 8 (256-bit beat), 2ch S = 4
   (256-bit) with the 2ch F2 row at S = 8 (512-bit beat, 2 x 2500 MS/s, sc8
   only); the 245.76 MHz design's 2ch rows are all S = 8 (512-bit beat).
+  So at fs 5000 the 2ch template is F4 (the sc16 maximum, 1250 MS/s per
+  channel): the prebuilt sets stop there, and 2 x 2500 MS/s is the F2
+  `ladder` build of `builds.txt`, which no set ships. At fs 4800 the same
+  F2 row IS the template (2 x 2400 MS/s, sc8), as at fs 4915.2 (2 x 2457.6).
+  Making fs 5000 alike = `2 2 5000 template` in `builds.txt` and a new set
+  (it then loses RX fc32 at the lower rates, like the other two).
 - Channel map (the SMA ports PYNQ's base overlay uses): ch0 DAC s20 / ADC
   tile 2 (m20 I, m21 Q); ch1 DAC s00 / ADC tile 0 (m02 I, m03 Q)
   (`v49_channel_slices`; `rfsoc/server/boards.py`).

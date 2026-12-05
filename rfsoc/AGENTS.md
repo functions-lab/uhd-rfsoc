@@ -45,6 +45,6 @@ the board setup for people; this file is the rules of the board side.
 | FPGA register maps of the data plane | `server/eth100g.py`, `server/tx_beamformer.py`, `server/rx_beamformer.py` |
 | wire format reference (packets, §10 conversions) | `server/vrt.py` |
 | RFDC bring-up, clocks, MTS, run-time MMCM retune | `rfsoc_lib/rfdc_task.py`, `rfdc.py`, `clocks.py`, `mts.py`, `clk_wiz.py` |
-| LMK04828 / LMX2594 register files per board | `rfsoc_lib/xrfclk/<board>/` |
-| 8A34001 GT refclk (ZCU216) | `rfsoc_lib/gt_refclk.py` + `xrfclk/ZCU216/gt_refclk_8a34001_156M25.txt` |
+| clock register files, one directory per board (`ZCU216`, `RFSoC4x2`, `ZCU208`: LMK04828 + LMX2594; `ZCU111`: LMK04208 + LMX2594) | `rfsoc_lib/xrfclk/<board>/` |
+| 8A34001 GT refclk (ZCU216, ZCU208: one register file for both) | `rfsoc_lib/gt_refclk.py` + `xrfclk/ZCU216/gt_refclk_8a34001_156M25.txt` |
 | board setup, bitstream copy, launcher | `setup_board.sh`, `xrfdc_mts_patch.py`, `get_bitstreams.sh`, `push_bitstreams.sh`, `../run_daemon.sh` |
