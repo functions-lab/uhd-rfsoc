@@ -13,7 +13,6 @@ You need:
   (PYNQ 3.0 or 3.1; zSFP28 cage, like the ZCU216) or a [ZCU111](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu111.html)
   (PYNQ 2.7, 3.0 or 3.1; four SFP28 cages: a QSFP28-to-4xSFP28 breakout cable)
   works the same way; the ZCU111 is tested on a board, the ZCU208 not yet.
-  The ZCU111 runs on its own oscillator (`clock_source = internal`).
 - **Host:** Linux (x86_64 or aarch64) with a ConnectX-5, -6 or -7
   100G NIC. We tested with UHD 4.6, DPDK 23.11 and GNU Radio 3.10 but it is 
   possible that other versions will still work.
@@ -52,9 +51,8 @@ shows the switch and the boot sequence (about a minute); for the ZCU216 the
 switch setting is in the board's user guide.
 
 **4. Log in.** The board takes its address from DHCP. The RFSoC 4x2 shows
-it on its display; for a ZCU216, look it up in your router's client list or
-on the USB serial console (115200 baud, `ip addr`). The user is `xilinx`,
-password `xilinx`:
+it on its display; for a ZCU216, look it up in your router's client list. 
+The user is `xilinx`, password `xilinx`:
 
 ```sh
 ssh-copy-id xilinx@<board-ip>               # once: step 2 copies the bitstreams over ssh without a password
