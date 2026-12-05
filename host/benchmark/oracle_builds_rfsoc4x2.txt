@@ -4,11 +4,12 @@
 # fs 5000 MS/s (dual RF-ADC tiles), 1T1R and 2T2R only. family normal: every
 # RFDC factor from the 1ch / 2ch maximum (F2 / F4: 2500 / 1250 MS/s per
 # channel, the highest rate whose sc16 stream fits the 100G link) down to 40;
-# family sc8max, sc8 only: 2ch F2, 2500 MS/s per channel (512-bit beat). Wire
+# family sc8max: the 2ch F2 build (512-bit beat) at the two rates only it
+# serves, 2500 (sc8) and 1666.67 MS/s per channel (sc12, sc8). Wire
 # formats: those backend.link_problem accepts in both directions at full rate.
 # Every build is a run-time-rate template: the two of
-# `make -C fpga BOARD=rfsoc4x2 templates FS=5000` (1ch F2, 2ch F4) serve
-# every normal-family rate; the sc8max build is in no prebuilt set. Run with
+# `make -C fpga BOARD=rfsoc4x2 templates FS=5000` (1ch F2, 2ch F2) serve
+# every rate here, the 2ch one on its 512-bit beat (no RX fc32). Run with
 # BUILDS=oracle_builds_rfsoc4x2.txt BOARD=xilinx@<board> (oracle.sh).
 normal    1  2500000000     rfsoc4x2_v49_1ch_qsfp_f2_fs5000   sc16,sc12,sc8      no
 normal    1  1666666666.7   rfsoc4x2_v49_1ch_qsfp_f3_fs5000   sc16,sc12,sc8      no
@@ -33,6 +34,7 @@ normal    2  250000000      rfsoc4x2_v49_2ch_qsfp_f20_fs5000  sc16,sc12,sc8,fc32
 normal    2  208333333.3    rfsoc4x2_v49_2ch_qsfp_f24_fs5000  sc16,sc12,sc8,fc32 no
 normal    2  125000000      rfsoc4x2_v49_2ch_qsfp_f40_fs5000  sc16,sc12,sc8,fc32 no
 sc8max    2  2500000000     rfsoc4x2_v49_2ch_qsfp_f2_fs5000   sc8                no
+sc8max    2  1666666666.7   rfsoc4x2_v49_2ch_qsfp_f2_fs5000   sc12,sc8           no
 # family 245m76: the 245.76 MHz clock family (fs 4915.2 MS/s), one
 # run-time-rate template per channel count serving every factor: each row is
 # a rate of that template. 2ch carries sc8 only at 2 x 2457.6 MS/s.

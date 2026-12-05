@@ -376,13 +376,16 @@ proc v49_eth100g_slaves {nch} {
 #
 #   N  family   F                                  S  beat   fabric = fs/F/S   per-channel rate
 #   1  normal   2 3 4 5 6 8 10 12 16 20 24 40       8  256 b  312.5 .. 15.6 MHz  2500 .. 125 MS/s
-#   2  normal   4 5 6 8 10 12 16 20 24 40           4  256 b  312.5 .. 31.3 MHz  1250 .. 125 MS/s
 #   2  sc8max   2                                   8  512 b  312.5 MHz          2500 MS/s, sc8 only
+#   2  normal   4 5 6 8 10 12 16 20 24 40           4  256 b  312.5 .. 31.3 MHz  1250 .. 125 MS/s
 #
-# The normal family's top rate is the highest whose sc16 stream fits the 100G
-# link (1ch 2500 MS/s and 2ch 2 x 1250 MS/s: 80 Gb/s each); sc8max is 2x the
-# 2ch maximum in sc8 (80 Gb/s). Builds are named
-# rfsoc4x2_v49_<N>ch_qsfp_f<F>_fs<fs> (builds.txt lists them).
+# Each N's first row is its template (builds.txt): built at its top rate, it
+# serves every lower factor at run time at its own S (Protocol §8). 2ch: the
+# sc8max row, 2 x 2500 MS/s in sc8 (80 Gb/s), then 1666.67 MS/s (sc12) and
+# 1250 MS/s and below (sc16) on the same 512-bit beat. The 2ch normal rows
+# are the fixed builds of the ladder, from the highest rate whose sc16 stream
+# fits the 100G link (2 x 1250 MS/s: 80 Gb/s) on a 256-bit beat. Builds are
+# named rfsoc4x2_v49_<N>ch_qsfp_f<F>_fs<fs> (builds.txt lists them).
 # TICK_STEP 1 on every build: one tick is one 32-bit slot time.
 proc v49_fs {} {
   expr {[info exists ::V49_FS] ? double($::V49_FS) : 5000.0}
@@ -392,7 +395,7 @@ proc v49_geometry {nch {F ""}} {
   # N -> list of {F S}, the default (first) row is the max-rate build
   set rows [dict create \
     1 {{2 8} {3 8} {4 8} {5 8} {6 8} {8 8} {10 8} {12 8} {16 8} {20 8} {24 8} {40 8}} \
-    2 {{4 4} {2 8} {5 4} {6 4} {8 4} {10 4} {12 4} {16 4} {20 4} {24 4} {40 4}} ]
+    2 {{2 8} {4 4} {5 4} {6 4} {8 4} {10 4} {12 4} {16 4} {20 4} {24 4} {40 4}} ]
   set fs [v49_fs]
   if {![dict exists $rows $nch]} { error "v49 (RFSoC4x2): no geometry for $nch channels (1 or 2)" }
   set row ""

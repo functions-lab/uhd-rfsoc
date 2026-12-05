@@ -22,18 +22,15 @@ Design rules and board facts of the RFSoC 4x2 builds; the flow rules are in
   RFDC at the build's geometry (Outclk fs/128, written to 3 decimals rounded
   half up, as the IP lists it), `apply_geometry` / `verify_rate_variant`
   as on the ZCU216.
-- Geometry rows (`v49_geometry`): 1ch S = 8 (256-bit beat), 2ch S = 4
-  (256-bit) with the 2ch F2 row at S = 8 (512-bit beat, 2 x 2500 MS/s, sc8
-  only); the 245.76 MHz design's 2ch rows are all S = 8 (512-bit beat).
-  So at fs 5000 the 2ch template is F4 (the sc16 maximum, 1250 MS/s per
-  channel): the prebuilt sets stop there, and 2 x 2500 MS/s is the F2
-  `ladder` build of `builds.txt`, which no set ships. At fs 4800 the same
-  F2 row IS the template (2 x 2400 MS/s, sc8), as at fs 4915.2 (2 x 2457.6).
-  To serve it from the sets: ship the F2 build next to the F4 template
-  (the daemon keeps F4 for the rates both give, Protocol §8, so only 1666.67
-  and 2500 MS/s are added), or make F2 the template in `builds.txt` (one
-  file, but a 512-bit beat at every rate: no RX fc32, like the other two
-  fs). Not built in the current flow, so its timing is not known.
+- Geometry rows (`v49_geometry`): 1ch S = 8 (256-bit beat); 2ch F2 at S = 8
+  (512-bit beat), the other 2ch rows at S = 4 (256-bit); the 245.76 MHz
+  design's 2ch rows are all S = 8. The 2ch template is the F2 row at every
+  fs (`builds.txt`): 2 x 2500 / 2457.6 / 2400 MS/s in sc8, the next factor
+  (1666.67 MS/s at fs 5000) in sc12, 1250 MS/s and below in sc16, all on the
+  512-bit beat, so no 2ch rate of a prebuilt set streams RX fc32 (Protocol
+  §10). The 2ch F >= 4 rows at fs 5000 are fixed `ladder` builds on a
+  256-bit beat, which do (625 MS/s and below); installed next to the
+  template, the daemon uses one for its rate (Protocol §8).
 - Channel map (the SMA ports PYNQ's base overlay uses): ch0 DAC s20 / ADC
   tile 2 (m20 I, m21 Q); ch1 DAC s00 / ADC tile 0 (m02 I, m03 Q)
   (`v49_channel_slices`; `rfsoc/server/boards.py`).
