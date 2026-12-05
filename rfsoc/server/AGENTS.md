@@ -94,7 +94,8 @@ the beat (checked against udp_streamer `S_WIDTH`), `TICK_STEP`,
 `TX_BUF_WORDS`, the beamformers, and whether the MTS clocking wizard has
 dynamic reconfiguration (a template: one `Variant` per run-time factor,
 `run_factors`, those whose converter clock the MMCM makes exactly and that
-is >= 10 MHz). A build without the register files of its clock plan in
+is >= 10 MHz; on a build with the low-rate chains also fs/40/2^k,
+`Variant.run_points`, see `rate_chain.py`). A build without the register files of its clock plan in
 `../rfsoc_lib/xrfclk/<board>/` is skipped. Two builds of one (N, rate)
 resolve to the one carrying more wire formats; the loaded bitstream's own
 run-time rates always win (they retune instead of reloading). The rate
@@ -139,7 +140,7 @@ can carry in the client's formats is refused before anything is reloaded.
   f vs fs/2. The fold is the daemon's, so the driver writes the value as it
   is (its own fold of a frequency beyond +-fs/2 mirrors the even zones,
   Protocol §3e). The value reported is f on the 48-bit NCO grid; the range
-  is 0 .. `Board.rf_max_hz` (6 GHz), a request outside is clamped; a channel
+  is 0 .. `Board.rf_max_hz` (6 GHz; 4 GHz on the Gen1 ZCU111), a request outside is clamped; a channel
   entering a zone beyond the first is logged as a warning
   (`backend.zone_warning`, `HwBackend._program_nco`). After every NCO change the phases of the direction's
   channels are reset together (§3d; `--nco-phase-reset`).

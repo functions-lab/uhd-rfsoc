@@ -1,7 +1,7 @@
 # rfsoc — the board side
 
 What runs on the RFSoC board (a ZCU216, ZCU208, ZCU111 or RFSoC 4x2 with its PYNQ image; the ZCU208
-and ZCU111 are not yet tested on hardware).
+is not yet tested on hardware).
 
 | path | what |
 |---|---|
@@ -110,7 +110,7 @@ From the top of the checkout:
 
 The daemon runs as root in the PYNQ environment. Extra arguments go to
 `server/uhd_rfsoc_daemon.py` (`--help` lists them). The board type is
-detected by itself; UHD sees both boards as `type=rfsoc`.
+detected by itself; UHD sees every board as `type=rfsoc`.
 
 ### 6. On the PC
 
