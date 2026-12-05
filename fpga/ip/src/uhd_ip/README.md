@@ -11,8 +11,8 @@ a UHD device: sources (`src/`), testbenches (`sim/`) and packaging.
 | `ch_interleave` | reorders the channels of a multi-channel beat to and from the wire order | §9 |
 | `tx_beamformer` | TX channel 0 to every DAC, each with its own weight; or bypass | §11 |
 | `rx_beamformer` | RX channel 0 = the weighted sum of all channels, the others unchanged; or bypass | §11 |
-| `rx_rate` | the RX low-rate chain's hub: K FIR Compiler half-band ÷2 stages after the RF-ADC's ÷40 (rates fs/40/2^k), DEPTH register at 0x8009_0000; depth 0 = bypass | §8 |
-| `tx_rate` | the TX low-rate chain's hub: K ×2 stages before the RF-DAC; depth and reset from `rx_rate` | §8 |
+| `rx_rate` | the RX low-rate chain's hub (the DDC of the top `README.md`'s overview figure): K FIR Compiler half-band ÷2 stages after the RF-ADC's ÷40 (rates fs/40/2^k), DEPTH register at 0x8009_0000; depth 0 = bypass | §8 |
+| `tx_rate` | the TX low-rate chain's hub (the DUC there): K ×2 stages before the RF-DAC; depth and reset from `rx_rate` | §8 |
 
 ## Use
 
