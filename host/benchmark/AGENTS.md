@@ -51,7 +51,9 @@ checks what.
 - Full duplex near the link rate is host-bound: a 6-core / 12-thread host
   with one DIMM channel reaches its limit at about 80 Gb/s each way, sc8
   and sc12 before sc16, and sc12 at 92-96 Gb/s never ran clean (the counts
-  are in `../AGENTS.md`, "Where a 6-core host stops"). The losses are
+  are in `../AGENTS.md`, "Where a 6-core host stops"; they predate
+  `tx_host_queue_us=0` in the layout, which made 2 x 1250 MS/s sc16 and fc32
+  clean). The losses are
   host-side; single-direction runs at those rates are clean (16-channel
   sc12 RX at 96 Gb/s excepted). Size run counts accordingly: 3 runs per
   case hide a 5-10 % failure rate.

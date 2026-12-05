@@ -53,7 +53,7 @@ BOARD_DIR=${BOARD_DIR:-/home/xilinx/jupyter_notebooks/uhd-rfsoc}
 RUNS=${RUNS:-10}
 DUR=${DUR:-30}
 FREQ=${FREQ:-950e6}
-LAYOUT=${LAYOUT:-rx_workers=2,worker_cpus=2:3,tx_workers=3,tx_worker_cpus=4:5:11,dpdk_rx_cores=8,dpdk_tx_core=10,dpdk_rxd=128,tx_max_pkts=256,num_recv_frames=1024}
+LAYOUT=${LAYOUT:-rx_workers=2,worker_cpus=2:3,tx_workers=3,tx_worker_cpus=4:5:11,dpdk_rx_cores=8,dpdk_tx_core=10,dpdk_rxd=128,tx_max_pkts=256,tx_host_queue_us=0,num_recv_frames=1024}
 export UHD_RFSOC_APP_CPUS=${APP_CPUS:-0,1,6,7}
 HK_CPUS=${HK_CPUS:-9}
 OUT=${OUT:-/tmp/uhd_rfsoc_oracle/$(date +%Y%m%d-%H%M%S)}
