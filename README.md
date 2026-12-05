@@ -236,8 +236,9 @@ Note:
   or `otw=sc12` to ask for the type you want.
 - **RFSoC 4x2, 2 channels at 5.0 GS/s** stop at 1250 MS/s per channel: its
   prebuilt bitstream is the sc16 one. 2 x 2500 MS/s in sc8 is a separate
-  fixed-rate build (`fpga/README.md`, `make BOARD=rfsoc4x2 ladder`); 4.9152
-  and 4.8 GS/s reach 2 x 2457.6 / 2400 MS/s with the prebuilt ones.
+  build that is not in the prebuilt sets (`make -C fpga BOARD=rfsoc4x2
+  bitstream N=2 F=2 FS=5000`, `fpga/README.md`); 4.9152 and 4.8 GS/s reach
+  2 x 2457.6 / 2400 MS/s with the prebuilt ones.
 - **ZCU208** is built and checked but not yet tested on a board.
 - **ZCU111** is a Gen1 RFSoC: each sample rate offers three per-channel rates
   (decimation 2, 4, 8), so 3932.16 MS/s gives the 3GPP rates 1966.08, 983.04
