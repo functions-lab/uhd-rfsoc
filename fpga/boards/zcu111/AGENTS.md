@@ -4,8 +4,9 @@ Design rules and board facts of the ZCU111 builds; the flow rules are in
 `../../AGENTS.md`. The ZCU111's xczu28dr is a **Gen1** RFSoC with the
 ZCU208's data-path shape (four DUAL RF-ADC tiles) but two RF-DAC tiles: the
 data path follows `../zcu208/AGENTS.md`, with the Gen1 limits below.
-**Block design checked (`STEP=bd`), not yet implemented or run on a board**:
-every fact comes from a primary source, none from a board. The probes, the
+**Built (every template meets timing) and tested on a board**: fs 4000 and
+3932.16, 1, 2, 4 and 8 channels, over the 100G link. The facts below come
+from primary sources; the board confirmed the ones marked so. The probes, the
 register decoders and the full research with line-level citations
 (`zcu111_facts.md`) are local, in the gitignored `fpga/build/_port/`.
 
@@ -76,10 +77,10 @@ register decoders and the full research with line-level citations
     -> fPD 160, N 50 integer mode (N 25 at fPD 320 is below the integer-mode
     minimum 28), VCO 8000 / CHDIV 2, SEG1_EN 0, FCAL_HPFD_ADJ 2, CAL_CLK_DIV
     1, ACAL_CMP_DLY 16, VCO assist VCO1 / 95 / 272.
-  - Not tested on a board: PLL2 at a 7.68 MHz phase detector with the
-    board's external PLL2 loop-filter components (unknown, schematic not
-    public) sized for PYNQ's 61.44 MHz. If the LMK04208 does not lock
-    (`Status`/LD), this is the first suspect.
+  - Confirmed on a board: PLL2 locks at the 7.68 MHz phase detector with
+    the board's external PLL2 loop-filter components (unknown, schematic not
+    public, sized for PYNQ's 61.44 MHz). If an LMK04208 ever fails to lock
+    (`Status`/LD), this is still the first suspect.
 - No external-reference variant in either family (a 10 MHz reference needs
   new PLL1 dividers); the daemon runs the ZCU111 on its own oscillator.
 - MTS: all four ADC and both DAC tiles, reference tile 0 of each (PG269:
@@ -87,14 +88,14 @@ register decoders and the full research with line-level citations
   (SYSREF divides fs/16, PL_CLK and the converter clock): 7.68 MHz meets it
   at every 3932.16 rate; 5 MHz at 4000 for F2 / F4 (250 / 125 MHz) but not
   for the 1 / 2-channel F8 run-time rate (62.5 MHz; no SYSREF the LMK04208
-  can make divides it), whose MTS alignment is unproven.
+  can make divides it); MTS nevertheless locked there on the board.
   `verify_rate_variant` checks the rule for every built template. The three
   LMX2594s are not phase-synchronised (VCO_PHASE_SYNC 0, CLKout3 / LMX SYNC
   off), as in PYNQ.
 - PL_CLK AL16/AL15 (IO_L13P/N_GC_QBC_64), PL_SYSREF AK17/AK16 (IO_L14P/N_GC_64),
-  HP bank 64 at 1.8 V (UG1271 Table 3-17). **UNCONFIRMED**: termination /
-  bias (UG1271: "series capacitor coupled"; no master XDC found). The XDC
-  uses LVDS + DIFF_TERM_ADV TERM_100 + DQS_BIAS. GC pins → BUFG → MMCM:
+  HP bank 64 at 1.8 V (UG1271 Table 3-17). Termination / bias (UG1271:
+  "series capacitor coupled"; no master XDC found): the XDC's LVDS +
+  DIFF_TERM_ADV TERM_100 + DQS_BIAS works on the board. GC pins → BUFG → MMCM:
   only the BUFG ANY_CMT_COLUMN setting (`board_xdc_nets`).
 - 100 GbE: no QSFP; four SFP28 cages SFP0..3 = GTY X0Y4..X0Y7 (quad 128,
   CMACE4_X0Y0; UG1271 Fig 3-29, BF sfp0..3), a QSFP28 → 4 x SFP28 breakout
@@ -109,8 +110,8 @@ register decoders and the full research with line-level citations
   qsfp128's lanes and one-quad QPLL0 (`CMAC_ONE_QUAD`) with `REFCLK_SOURCE
   clk1+1`; the GT wizard's port list is identical to qsfp128's (probe6).
   Quad 128's QPLL0 fed from quad 129's refclk1 (the ZCU216 routes the other
-  way, clk1-1) places, routes and meets timing (the 1ch build); a lock on a
-  board is still unproven. MGTREFCLK0/1_128 are the
+  way, clk1-1) places, routes and meets timing (the 1ch build) and locks on
+  the board (the 100G link comes up). MGTREFCLK0/1_128 are the
   Si5382 clock-recovery path (state unknown): not used. TX_DISABLE are
   jumpers (UG1271 Table 3-21): `board_top_ties {}`.
 - LEDs: `led[7:0]` = GPIO_LED_0..7 (AR13 AP13 AR16 AP16 AP15 AN16 AN17 AV15,

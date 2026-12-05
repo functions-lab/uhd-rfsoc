@@ -463,9 +463,9 @@ caller converts alone instead of waiting.
   to; `dsp_freq_policy` MANUAL / AUTO / NONE behave as on a USRP. A plain tune
   has DSP part 0 (one NCO write; the DSP node skips an unchanged value).
 * **Frequency range.** The frontend's `freq/range` and `los/NCO/freq/range`
-  are the daemon's `get_*_freq_range` (0..6 GHz, the converters' analog
-  bandwidth, whatever the build; Protocol §3e), cached in `dev_state` and
-  re-read by `set_rate()` after every rate change.
+  are the daemon's `get_*_freq_range` (0..6 GHz, 0..4 GHz on the ZCU111: the
+  converters' analog bandwidth, whatever the build; Protocol §3e), cached in
+  `dev_state` and re-read by `set_rate()` after every rate change.
   `multi_usrp::get_*_freq_range()` is UHD's overall range, the frontend's
   widened by the DSP part (±rate/2); the NCO centre still stops at the
   frontend's.
@@ -485,8 +485,9 @@ caller converts alone instead of waiting.
   LOs.
 * **Bandwidth.** The sample rate (fs / the decimation or interpolation
   factor in force; the RFDC filters' -3 dB width is 0.96 x it,
-  `benchmark/rate_bandwidth.py` measures it), range = that value; it follows the
-  rate, setting it only reads it back.
+  `benchmark/rate_bandwidth.py` measures it; below fs/40, fs/40/2^k, the
+  FPGA's half-band chains, flat to 0.4 x the rate, aliases 88 dB down),
+  range = that value; it follows the rate, setting it only reads it back.
 * **Rate.** `set_rx_rate` goes to the daemon's `set_rx_rate <ch> <hz> [otw=<fmt>]`
   (the declared format: device arg `otw=` or the latest streamer's) and is
   served by the highest of this N's builds (`get_rx_rates`) at or below it

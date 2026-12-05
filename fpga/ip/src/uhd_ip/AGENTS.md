@@ -1,7 +1,7 @@
 # AGENTS.md — fpga/ip/src/uhd_ip
 
-Working directory of the UHD data-plane IP (ZCU216 and RFSoC 4x2). Read before
-touching `src/`.
+Working directory of the UHD data-plane IP (every board: ZCU216, RFSoC 4x2,
+ZCU208, ZCU111). Read before touching `src/`.
 
 ## Layout and flow
 - `src/<core>.v` — the RTL (Verilog-2001 + XPM). One module per file, no

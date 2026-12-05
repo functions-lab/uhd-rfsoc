@@ -1,8 +1,8 @@
 # host — the PC side
 
-`libuhd_rfsoc.so` is a UHD 4.6 device module. It makes a ZCU216 or RFSoC 4x2
-running the board daemon look like a USRP (`type=rfsoc`) to every stock UHD
-application: `uhd_usrp_probe`, `rx_samples_to_file`, `benchmark_rate`,
+`libuhd_rfsoc.so` is a UHD 4.6 device module. It makes a ZCU216, RFSoC 4x2,
+ZCU208 or ZCU111 running the board daemon look like a USRP (`type=rfsoc`)
+to every stock UHD application: `uhd_usrp_probe`, `rx_samples_to_file`, `benchmark_rate`,
 GNU Radio, Python `uhd`.
 
 Samples travel over the 100 GbE link with DPDK; control goes over the LAN.
@@ -105,10 +105,13 @@ Good to know:
   `UHD_RFSOC_MODULE=$PWD/build/libuhd_rfsoc.so uhd-rfsoc ...`, with nothing
   installed (two copies of the module in one process is an error).
 - **Channels:** `channels=N` selects the bitstream: 1, 2, 4, 8 or 16 on a
-  ZCU216; 1 or 2 on an RFSoC 4x2. A new N reloads it (~16 s).
+  ZCU216; 1, 2, 4 or 8 on a ZCU208 or ZCU111; 1 or 2 on an RFSoC 4x2.
+  A new N reloads it (~16 s).
 - **Rate:** `set_rx_rate` / `--rate` picks the sample rate (= bandwidth)
-  from the installed builds' rates, met from below. The board retunes (~1 s)
-  or reloads (seconds). The rates: `../README.md`, "Sampling rate
+  from the installed builds' rates, met from below: fs/F, and below fs/40
+  the FPGA's low-rate chains (fs/40/2^k, down to 1.875 MS/s; not on the
+  ZCU111). The board retunes (~1 s; a chain-only change touches neither the
+  converters nor the clocks) or reloads (seconds). The rates: `../README.md`, "Sampling rate
   options".
 - **Top rates in sc8 or sc12:** the rates that only a narrow wire format
   fits need the device argument `otw=sc8` (or `otw=sc12`) and the matching

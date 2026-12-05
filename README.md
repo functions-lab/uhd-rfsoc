@@ -43,11 +43,11 @@ The board's FPGA streams I/Q samples to the host over a 100 GbE link, a daemon o
 </tr>
 <tr>
 <td><b>Run-time sample rate</b></td>
-<td><b>The application chooses the bandwidth.</b> A standard UHD rate request sets the rate per channel, from 60 MS/s to 2500 MS/s, with the LTE / 5G NR rates among them. The board retunes itself.</td>
+<td><b>The application chooses the bandwidth.</b> A standard UHD rate request sets the rate per channel, from 1.875 MS/s to 2500 MS/s, with the LTE / 5G NR rates among them. The board retunes itself.</td>
 </tr>
 <tr>
 <td><b>Multi-channel</b></td>
-<td><b>1 to 16 channels, aligned.</b> The device argument <code>channels=N</code> selects 1, 2, 4, 8 or 16 TX and RX channels on a ZCU216 (1 or 2 on an RFSoC 4x2), aligned by multi-tile sync like a multi-channel USRP.</td>
+<td><b>1 to 16 channels, aligned.</b> The device argument <code>channels=N</code> selects 1, 2, 4, 8 or 16 TX and RX channels on a ZCU216 (1, 2, 4 or 8 on a ZCU208 or ZCU111, 1 or 2 on an RFSoC 4x2), aligned by multi-tile sync like a multi-channel USRP.</td>
 </tr>
 <tr>
 <td><b>Wire formats</b></td>
@@ -76,20 +76,22 @@ Each board offers several channel counts and sample rates ([Sampling rate option
 | [**Xilinx RFSoC ZCU216**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu216.html) | 16T16R | 1, 2, 4, 8, 16 | 1250 MS/s | 0 .. 6000 MHz (first Nyquist zone 0 .. 1250 MHz) |
 | [**Real Digital RFSoC 4x2**](https://www.realdigital.org/hardware/rfsoc-4x2) | 2T4R | 1, 2 | 2500 MS/s | 0 .. 6000 MHz (first Nyquist zone 0 .. 2500 MHz) |
 | [**Xilinx RFSoC ZCU208**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu208.html) (not yet tested on a board) | 8T8R | 1, 2, 4, 8 | 2500 MS/s | 0 .. 6000 MHz (first Nyquist zone 0 .. 2500 MHz) |
-| [**Xilinx RFSoC ZCU111**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu111.html) (not yet tested on a board) | 8T8R | 1, 2, 4, 8 | 2000 MS/s | 0 .. 4000 MHz (first Nyquist zone 0 .. 2000 MHz) |
+| [**Xilinx RFSoC ZCU111**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu111.html) | 8T8R | 1, 2, 4, 8 | 2000 MS/s | 0 .. 4000 MHz (first Nyquist zone 0 .. 2000 MHz) |
 | **Other Xilinx RFSoC boards** | Work in progress | | | |
 
-A carrier above the first Nyquist zone (half the converter rate) is tuned
-like any other, and UHD logs a warning: the converter cannot tell the zones
-apart, so put a bandpass filter for the carrier's zone on the RF port.
+The carrier range is the converters' analog bandwidth, whatever the sample
+rate. A carrier above the first Nyquist zone (half the converter rate
+f_RFDC) is tuned like any other, its spectrum upright, and UHD logs a
+warning: the converter cannot tell the zones apart, so put a bandpass filter
+for the carrier's zone on the RF port.
 
 ## Quick start
 
 ### Before you run
 
-- **Board:** a ZCU216 or RFSoC 4x2 running PYNQ 2.7, 3.0 or 3.1 ([how to flash it](QUICK_START.md#before-you-start-pynq-on-the-sd-card)), on the LAN, with a QSFP28 100G cable to the host.
+- **Board:** a ZCU216, RFSoC 4x2 or ZCU111 running PYNQ 2.7, 3.0 or 3.1 (a ZCU208: PYNQ 3.0 or 3.1) ([how to flash it](QUICK_START.md#before-you-start-pynq-on-the-sd-card)), on the LAN, with a QSFP28 100G cable to the host.
 - **Host:** Linux (x86_64 or aarch64) with a ConnectX-5, -6 or -7 100G NIC. Tested with UHD 4.6, DPDK 23.11 and GNU Radio 3.10.
-- **Bitstreams:** prebuilt for every board and PYNQ version in [uhd-rfsoc-bitstream](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases). The setup fetches the one set your board needs (15-55 MB).
+- **Bitstreams:** prebuilt for every board and each PYNQ version it supports in [uhd-rfsoc-bitstream](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases). The setup fetches the one set your board needs (15-55 MB).
 
 ### 1. Set up the board and the host
 
@@ -173,7 +175,7 @@ uhd-rfsoc benchmark_rate --args type=rfsoc,channels=4,otw=sc8 --channels 0,1,2,3
 - ${\color{orange}\textsf{Orange}}$ rates are only available for sc12 or sc8. ${\color{red}\textsf{Red}}$ rates are only available for sc8.
 - Uncoloured rates fit in every format.
 
-| Board | f_RFDC (GS/s) | Carrier (MHz) | Channels | Max f_s in sc16 / sc12 / sc8 (MS/s) | Supported f_s per channel (MS/s) |
+| Board | f_RFDC (GS/s) | First Nyquist zone (MHz) | Channels | Max f_s in sc16 / sc12 / sc8 (MS/s) | Supported f_s per channel (MS/s) |
 |---|---|---|---|---|---|
 | **ZCU216** | 2.5 | 0 .. 1250 | 1 | 1250 / 1250 / 1250 | 1.95, 3.91, 7.81, 15.62, 31.25, 62.5, 104.17, 125, 156.25, 208.33, 250, 312.5, 416.67, 500, 625, 833.33, 1250 |
 | | | | 2 | 1250 / 1250 / 1250 | 1.95, 3.91, 7.81, 15.62, 31.25, 62.5, 104.17, 125, 156.25, 208.33, 250, 312.5, 416.67, 500, 625, 833.33, 1250 |
@@ -217,8 +219,10 @@ uhd-rfsoc benchmark_rate --args type=rfsoc,channels=4,otw=sc8 --channels 0,1,2,3
 | | | | 4 | 491.52 / 983.04 / 983.04 | **491.52**, ${\color{orange}\textsf{983.04}}$ |
 | | | | 8 | — / 491.52 / 491.52 | ${\color{orange}\textsf{\textbf{491.52}}}$ |
 
+- The carrier can be anywhere in 0 .. 6000 MHz (0 .. 4000 MHz on the ZCU111);
+  the first Nyquist zone column is where no zone filter is needed.
 - Rates below fs/40 (the first five on the ZCU216, six on the RFSoC 4x2 and the
-  ZCU208: down to ~1.92 MS/s; none on the ZCU111, whose Gen1 RFDC stops at
+  ZCU208: down to 1.875 MS/s; none on the ZCU111, whose Gen1 RFDC stops at
   factor 8) come from the FPGA's own low-rate chains: FIR Compiler
   half-band stages after the RF-ADC's ÷40 and before the RF-DAC's ×40, each
   passing 0.4 x the new rate flat (0.001 dB) and rejecting aliases by 88 dB.
@@ -229,8 +233,8 @@ Note:
 
 - **The OTW format is sc16 by default.** Pass the device argument `otw=sc8`
   or `otw=sc12` to ask for the type you want.
-- **ZCU208 and ZCU111** are built and checked but not yet tested on a board.
-  The ZCU111 is a Gen1 RFSoC: each sample rate offers three per-channel rates
+- **ZCU208** is built and checked but not yet tested on a board.
+- **ZCU111** is a Gen1 RFSoC: each sample rate offers three per-channel rates
   (decimation 2, 4, 8), so 3932.16 MS/s gives the 3GPP rates 1966.08, 983.04
   and 491.52; 122.88 and 61.44 MS/s are not reachable on it.
 

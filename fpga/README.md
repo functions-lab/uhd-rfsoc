@@ -10,10 +10,11 @@ board-specific, `flow/` builds it, `make` drives it.
 | AMD ZCU111 | `zcu111` | 1, 2, 4, 8 | 4000, 3932.16 | 8 |
 | Real Digital RFSoC 4x2 | `rfsoc4x2` | 1, 2 | 5000, 4915.2, 4800 | 6 |
 
-The ZCU208 and ZCU111 builds are new and **not yet tested on a board**: they
-meet timing and pass every design and daemon check, but MTS lock, the
-converter clocks and the 100G link are unproven there (`boards/zcu208/AGENTS.md`,
-`boards/zcu111/AGENTS.md`). The ZCU111 is a Gen1 RFSoC: its templates retune
+The ZCU111 builds are tested on a board (both fs, every channel count). The
+ZCU208 builds are **not yet tested on a board**: they meet timing and pass
+every design and daemon check, but MTS lock, the converter clocks and the
+100G link are unproven there (`boards/zcu208/AGENTS.md`). The ZCU111 is a
+Gen1 RFSoC: its templates retune
 to factors 2, 4 and 8 only (at 3932.16 MS/s: 1966.08, 983.04 and 491.52 MS/s
 per channel, the 3GPP rates; at 4000: 2000, 1000 and 500); its clock register
 files were made in TICS Pro; and its 100G link is its four SFP28 cages, used
@@ -22,7 +23,9 @@ image (3.0.1 and 3.1.1 exist), so it has PYNQ 3.0 and 3.1 sets only.
 
 A **template** is the top-rate build of one channel count at one fs. At run
 time the board's daemon retunes it to every lower rate, so the templates
-alone cover every rate.
+alone cover every rate: the RFDC factors F down to 40 and, on the Gen3
+boards, the low-rate chains below it (fs/40/2^k, k = 1..5 on the ZCU216,
+1..6 on the RFSoC 4x2 and ZCU208: down to 1.875 MS/s).
 
 A bitstream is named `<board>_v49_<N>ch_qsfp_f<F>_fs<fs>.bit`, with a `.hwh`
 next to it: N channels, RFDC factor F, converter rate fs in MS/s (decimal
