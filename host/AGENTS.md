@@ -225,7 +225,9 @@ so a buffer is reused while it is still in L3 -- see both device args.
   ZCU216 and RFSoC 4x2, every fs). One direction at a time is clean at every
   top rate, apart from 16-channel sc12 RX at 96 Gb/s (85.7 % of the samples).
   Full duplex reaches the host's limit at about 80 Gb/s each way, sc8 and
-  sc12 before sc16. Clean runs at 77-80 Gb/s each way: sc16 47 / 54,
+  sc12 before sc16. Clean runs at 77-80 Gb/s each way (counted before the
+  layout had `tx_host_queue_us=0`, which made 2 x 1250 MS/s sc16 and fc32
+  clean in 14 / 14, below): sc16 47 / 54,
   1-channel fc32 18 / 18, 2-channel fc32 3 / 12, sc8 14 / 33, sc12 13 / 33;
   sc12 at 92-96 Gb/s (8 and 16 channels) 0 / 18. One or two rate steps down
   (51-64 Gb/s) every case ran clean except 2-channel fc32 at 500 MS/s
@@ -264,10 +266,20 @@ so a buffer is reused while it is still in L3 -- see both device args.
   `UHD_RFSOC_APP_CPUS=0,1,6,7` (the app's RX and TX threads get two cores) and
   `rx_workers=2,worker_cpus=2:3,tx_workers=3,tx_worker_cpus=4:5:11,`
   `dpdk_rx_cores=8,dpdk_tx_core=10,dpdk_rxd=128,tx_max_pkts=256,`
-  `num_recv_frames=1024` (a 1024-packet RX ring keeps even a stalled backlog
-  near L3; at 4096 a stall left RX behind on cold buffers), housekeeping CPU
-  9. With the default dpdk_rxd (512/queue) or both pools on the same 4 cores
-  RX falls to about half the rate. Use it with `isolate_cpus.sh apply 9` and
+  `tx_host_queue_us=0,num_recv_frames=1024` (a 1024-packet RX ring keeps even
+  a stalled backlog near L3; at 4096 a stall left RX behind on cold buffers),
+  housekeeping CPU 9. With the default dpdk_rxd (512/queue) or both pools on
+  the same 4 cores RX falls to about half the rate. `tx_host_queue_us=0`
+  keeps TX to the 256 packets in flight: the default host queue (20 ms,
+  capped at 2048 packets = 16.8 MB, more than a 15 MB L3) fills whenever the
+  application runs ahead, and its packets go cold. Measured on an RFSoC 4x2
+  at 2 x 1250 MS/s (80 Gb/s each way), strict 10 s duplex runs: with the
+  default queue a run either stayed clean or collapsed for the rest of the
+  run -- TX packing 12.0 -> 6.2 GB/s, RX at 47-68 % with the NIC dropping
+  (`rx_discards_phy`), thousands of TX realign restarts as a symptom; sc16
+  1 / 6 clean, fc32 3 / 10 (`tx_realign=0` collapsed the same). With
+  `tx_host_queue_us=0`: sc16 8 / 8, fc32 6 / 6, not one sample lost or late
+  in either direction. Use it with `isolate_cpus.sh apply 9` and
   governor `performance`; it is what `benchmark/oracle.sh` runs (its
   `LAYOUT` / `APP_CPUS` / `HK_CPUS` defaults). Keep the PC otherwise idle for
   the cases near the link rate: the FPGA's 4 MiB TX buffer covers 0.35 ms of
@@ -304,7 +316,7 @@ so a buffer is reused while it is still in L3 -- see both device args.
 | `async_port` | `recv_port+16` | TX status port (§7): steered into the DPDK status queue, read by the TX lcore |
 | `tx_spin_us`, `tx_yield_us` | 20, 2000 | credit wait in `send()`: spin (`pause`) this long, then `sched_yield` until `tx_yield_us`, then 20 us naps |
 | `tx_max_pkts` | 2040 | TX packets allowed in flight (FPGA packet slots, §6) |
-| `tx_host_queue_us` | 20000 | host queue beyond the FPGA's credit: `send()` may queue this much play-out (at most 2048 packets) more than the FPGA buffer holds; the TX lcore's credit gate releases it as the FPGA frees room ([Data plane](#data-plane-dpdk)), so an application that runs ahead is not held in `send()` while the FPGA is full. 0 = `send()` waits for FPGA credit itself |
+| `tx_host_queue_us` | 20000 | host queue beyond the FPGA's credit: `send()` may queue this much play-out (at most 2048 packets) more than the FPGA buffer holds; the TX lcore's credit gate releases it as the FPGA frees room ([Data plane](#data-plane-dpdk)), so an application that runs ahead is not held in `send()` while the FPGA is full. 0 = `send()` waits for FPGA credit itself (the full-rate duplex layout: a full queue is up to 16.8 MB of TX packets, beyond L3) |
 | `tx_realign` | 1 | USRP semantics for timed bursts: a timed start the FPGA can no longer meet (within `tx_realign_margin_us` of the FPGA time, estimated from the last status packet) drops its samples that are already late and starts at the first one that is not -- a USRP drops a late burst, the FPGA would play it late, i.e. at the wrong time; after an FPGA underflow or late event inside a timed burst, the burst is closed and restarted on its own time grid (the next sample at its intended time), no earlier than the closed burst's queued tail can have played: that tail is as late as its burst started (the late event's TSF), so the samples up to it are dropped as late; otherwise every restart was late again and restarted again (one 32 ms `send()` stall: 416 restarts in 20 s). An underflow's own delay is not reported, so its restart is typically late once and the next realign takes that measure: two restarts per underflow in the stall and busy-CPU tests (one 120 s run under heavy overload took ~7 per underflow). Counted in the `TX realign:` line at streamer destruction. 0 = play late samples late |
 | `tx_realign_margin_us` | 300 | how far ahead of the estimated FPGA time a (re)started timed burst must begin |
 | `tx_prefill` | auto | packets the TX lcore holds before releasing an untimed burst back to back (an untimed burst plays from its first packet, so this is its starting lead). `auto`: `tx_prefill_lead_us` of play-out at the current rate and wire format, at least 32, at most 3/4 of the FPGA credit, 256 and `tx_max_pkts` - 1. A number fixes it, 0 turns it off. A fixed 32 is only 27 us of 1ch fc32 at full rate: every such run underflowed once, right after them |
