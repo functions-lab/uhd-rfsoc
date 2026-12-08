@@ -61,7 +61,7 @@ check)
     rc=0
     bad=$(sed -e 's/#.*//' "$FILE" | awk 'NF && !(($1 == "pynq" && (NF == 3 || (NF == 4 && $4 == "default"))) || ($1 == "ip" && NF == 4)) { print NR": "$0 }')
     [ -z "$bad" ] || { echo "malformed lines in $FILE:"; echo "$bad"; rc=1; }
-    vre='^[0-9]{4}\.[0-9]+$'
+    vre='^[0-9]{4}\.[0-9]+(\.[0-9]+)?$'
     while read -r _ pq viv _; do
         [[ $pq =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "pynq $pq: not a version"; rc=1; }
         [[ $viv =~ $vre ]] || { echo "pynq $pq: Vivado '$viv' is not a release (YYYY.N)"; rc=1; }
