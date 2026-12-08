@@ -40,7 +40,7 @@ check-board:
 	@[ -f boards/$(BOARD)/board.tcl ] || { echo "unknown BOARD=$(BOARD) (one of: $(BOARDS))"; exit 2; }
 check-vivado:
 	@[ -n "$(VIVADO_VERSION)" ] || { echo "unknown PYNQ=$(PYNQ) (one of: $$(flow/versions.sh pynqs))"; exit 2; }
-	@v=$$(vivado -version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+' | head -1); \
+	@v=$$(vivado -version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1); \
 	[ "$$v" = "v$(VIVADO_VERSION)" ] || { echo "PYNQ $(PYNQ) needs Vivado $(VIVADO_VERSION) on PATH (found: $${v:-none}); source <Vivado>/settings64.sh"; exit 2; }
 
 versions:
