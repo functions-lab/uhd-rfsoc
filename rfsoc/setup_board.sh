@@ -8,7 +8,7 @@
 #
 # Steps:
 #   1. xrfdc MTS bindings: PYNQ's xrfdc Python wrapper (the same in PYNQ 2.7,
-#      3.0 and 3.1) lacks the multi-tile-sync API the daemon needs;
+#      3.0, 3.1 and 4.0) lacks the multi-tile-sync API the daemon needs;
 #      rfsoc/xrfdc_mts_patch.py adds it to the venv's copy (originals kept as
 #      *.stock) and the import is verified. An xrfdc that already has it
 #      (patched by another installer) is left alone.

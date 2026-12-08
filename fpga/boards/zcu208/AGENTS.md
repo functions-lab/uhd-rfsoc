@@ -70,8 +70,10 @@ board**: every fact below comes from a primary source, none from a board.
   No FPGA pin, no `sfp_tx_disable_b` port, `board_top_ties {}`.
 - LEDs: `led[7:0]` = GPIO_LED_0..7_LS (AR19 AT17 AR17 AU19 AU20 AW21 AV21
   AV17, LVCMOS12), axi_gpio_led single channel.
-- PYNQ images: 3.0.1, 3.1.1 (and 4.0) exist for the ZCU208; there is no
-  official 2.7 image: the published sets are PYNQ 3.0 and 3.1 only.
+- PYNQ images: 3.0.1, 3.1.1 and 4.0.0 exist for the ZCU208 (RFSoC-PYNQ
+  v4.0.0 builds it); there is no official 2.7 image: the prebuilt sets are
+  PYNQ 3.0 and 3.1, and the PYNQ 4.0 set is built, not yet committed or run
+  on a PYNQ 4.0 image.
   `pynq_board` / `$BOARD` = `ZCU208`.
 
 ## Design

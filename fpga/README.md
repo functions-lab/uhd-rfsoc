@@ -19,7 +19,7 @@ to factors 2, 4 and 8 only (at 3932.16 MS/s: 1966.08, 983.04 and 491.52 MS/s
 per channel, the 3GPP rates; at 4000: 2000, 1000 and 500); its clock register
 files were made in TICS Pro; and its 100G link is its four SFP28 cages, used
 with a QSFP28-to-4xSFP28 breakout cable. The ZCU208 has no official PYNQ 2.7
-image (3.0.1 and 3.1.1 exist), so it has PYNQ 3.0 and 3.1 sets only.
+image (3.0.1, 3.1.1 and 4.0.0 exist), so its prebuilt sets are PYNQ 3.0 and 3.1 (its PYNQ 4.0 set is built, not yet committed).
 
 A **template** is the top-rate build of one channel count at one fs. At run
 time the board's daemon retunes it to every lower rate, so the templates
@@ -54,10 +54,11 @@ Each PYNQ image needs bitstreams built with one Vivado release
 | 2.7 | 2021.1 | (default) | `build/<board>/` | `bitstreams/pynq2.7/<board>/` |
 | 3.0 | 2022.1 | `PYNQ=3.0` | `build/pynq3.0/<board>/` | `bitstreams/pynq3.0/<board>/` |
 | 3.1 | 2024.1 | `PYNQ=3.1` | `build/pynq3.1/<board>/` | `bitstreams/pynq3.1/<board>/` |
+| 4.0 | 2025.2 | `PYNQ=4.0` | `build/pynq4.0/<board>/` | `bitstreams/pynq4.0/<board>/` |
 
 The prebuilt sets all come from
 [uhd-rfsoc-bitstream](https://github.com/functions-lab/uhd-rfsoc-bitstream), the `bitstreams/`
-submodule at the top of the repository. Each of its releases also has one
+submodule at the top of the repository; the PYNQ 4.0 set is not committed there yet. Each of its releases also has one
 zip per set, `uhd-rfsoc-bitstreams-<board>-pynq<version>.zip`.
 
 The file names are the same for every PYNQ version, so keep each version's

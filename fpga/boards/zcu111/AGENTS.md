@@ -118,8 +118,9 @@ register decoders and the full research with line-level citations
   LVCMOS18, BF `led_8bits`).
 - XM500 SMAs (UG1271 Table D-1): ADC 224/225 and DAC 229 have baluns
   (single-ended SMAs); ADC 226/227 and DAC 228 are differential pairs.
-- PYNQ: images 2.7, 3.0.1, 3.1.1 exist; `$BOARD` = `ZCU111`; no ZCU111 base
-  overlay exists upstream.
+- PYNQ: images 2.7, 3.0.1, 3.1.1 and 4.0.0 exist; `$BOARD` = `ZCU111`; no
+  ZCU111 base overlay exists upstream (RFSoC-PYNQ v4.0.0 has its board
+  directory without a `base` one).
 
 ## Design
 - Two designs (`board_families {320.0 zcu111_uhd_v49_320m 122.88

@@ -23,6 +23,7 @@
 pynq 2.7 2021.1 default
 pynq 3.0 2022.1
 pynq 3.1 2024.1
+pynq 4.0 2025.2
 
 # Vivado 2022.1: RFDC 2.6 (2.5 is gone), Zynq UltraScale+ PS 3.4 (3.3 is
 # upgrade-only)

@@ -17,7 +17,8 @@ is not yet tested on hardware).
 
 You need:
 
-- a ZCU216, ZCU208, ZCU111 or RFSoC 4x2 running PYNQ 2.7, 3.0 or 3.1 (ZCU208: 3.0 or 3.1), on the LAN (ssh as
+- a ZCU216, ZCU208, ZCU111 or RFSoC 4x2 running PYNQ 2.7, 3.0, 3.1 or 4.0 (ZCU208: 3.0, 3.1 or 4.0; no
+  PYNQ 4.0 image for the ZCU216; the 4.0 bitstreams are built, not yet run on a PYNQ 4.0 image), on the LAN (ssh as
   user `xilinx`);
 - the QSFP28 cable to the host PC;
 - the bitstreams for that PYNQ version. Every prebuilt set comes from
