@@ -34,3 +34,9 @@ ip 2022.1 zynq_ultra_ps_e 3.4
 # gtwizard_ultrascale 1.7 and clk_wiz 6.0 are unchanged
 ip 2024.1 usp_rf_data_converter 2.6
 ip 2024.1 zynq_ultra_ps_e 3.5
+
+# Vivado 2025.2.1 (PYNQ 4.0): RFDC 2.6 (2.5 is gone), Zynq UltraScale+ PS 3.5
+# (3.3 is gone; PYNQ 3.1's 2024.1 overlays use it too). cmac_usplus 3.1,
+# gtwizard_ultrascale 1.7, clk_wiz 6.0 and util_ds_buf 2.2 are unchanged
+ip 2025.2.1 usp_rf_data_converter 2.6
+ip 2025.2.1 zynq_ultra_ps_e 3.5
