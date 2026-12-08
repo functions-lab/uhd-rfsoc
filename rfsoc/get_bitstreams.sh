@@ -12,7 +12,7 @@
 # SHA256SUMS. Needs git >= 2.25 and no account: the bitstream
 # repository is public and fetched over https.
 #
-#   <board> <pynq-version>   board: zcu216, zcu208, zcu111, rfsoc4x2; version: 2.7, 3.0, 3.1.
+#   <board> <pynq-version>   board: zcu216, zcu208, zcu111, rfsoc4x2; version: 2.7, 3.0, 3.1, 4.0.
 #                            Fetch that set; install it with
 #                            rfsoc/push_bitstreams.sh.
 #   <user@board>             ask the board over ssh which board and PYNQ

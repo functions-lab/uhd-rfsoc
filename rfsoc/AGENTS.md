@@ -25,8 +25,9 @@ the board setup for people; this file is the rules of the board side.
   tested without a board by `server/tests/test_xrfdc_mts_patch.py`). PYNQ
   2.7, 3.0 and 3.1 ship the same `xrfdc` wrapper (byte-identical
   `xrfdc_functions.c`, libxrfdc from the 2020.2 RFDC driver) and the patch
-  applies to each; the venv is `/usr/local/share/pynq-venv` on all three
-  (Python 3.8 on 2.7, 3.10 on 3.x).
+  applies to each; PYNQ 4.0's `xrfdc` is not checked against it yet. The
+  venv is `/usr/local/share/pynq-venv` on all four (Python 3.8 on 2.7,
+  3.10 on 3.0 and 3.1, 3.12 on 4.0).
   The daemon reports a missing binding as one line naming the script
   (`hw_backend.SetupError`), never as a traceback. Keep it that way for any
   further image dependency.

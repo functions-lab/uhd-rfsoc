@@ -81,7 +81,7 @@ Rules and map of the FPGA side. `README.md` has the commands; each board's
 ## PYNQ versions
 
 What ties a bitstream to a PYNQ image, as of PYNQ 2.7, 3.0.1 and 3.1.x
-(their sources):
+(their sources; PYNQ 4.0 only in the Vivado release it is built with below):
 
 - **Not the bitstream itself**: PYNQ loads the `.bit` through the FPGA
   manager whatever Vivado wrote it, and sets nothing of the PS from it.
@@ -89,15 +89,17 @@ What ties a bitstream to a PYNQ image, as of PYNQ 2.7, 3.0.1 and 3.1.x
   `pl_server` parser, 3.x the `pynqmetadata` one); the daemon reads it too
   (`rfsoc/server/hw_backend.py`). A PYNQ image is tested against the
   `.hwh` of the Vivado release its own overlays are built with: PYNQ 2.7
-  2020.2, 3.0 2022.1, 3.1 2024.1 (PYNQ changelog; the RFSoC 4x2 base
-  overlays of 3.0 / 3.1 are 2022.1 / 2024.1 designs).
+  2020.2, 3.0 2022.1, 3.1 2024.1, 4.0 2025.2 (PYNQ changelog; the RFSoC 4x2
+  base overlays of 3.0 / 3.1 are 2022.1 / 2024.1 designs, and PYNQ 4.0's
+  sdbuild kernel and RFSoC-PYNQ v4.0.0's designs are 2025.2).
 - **The RFDC driver**: `xrfdc` is the same in 2.7, 3.0 and 3.1: the same
   Python wrapper (no MTS: `rfsoc/setup_board.sh` adds it on each), libxrfdc
   from the 2020.2 RFDC driver, bound to IP versions 2.3 / 2.4 (2.7) and
   2.6 / 2.4 / 2.3 (3.x). Vivado 2021.1's RFDC 2.5 is in neither list, so the
   daemon loads overlays with `ignore_version=True` (`rfsoc_lib/rfsoc_overlay.py`).
 - **The PS IP**: `zynq_ultra_ps_e` 3.3 (2021.1), 3.4 (2022.1), 3.5 (2023.1,
-  2024.1); the PL clocks PYNQ sets come from the `.hwh`.
+  2024.1); the PL clocks PYNQ sets come from the `.hwh`. PYNQ 4.0's RFDC
+  and PS IP versions are not read yet.
 
 So "a bitstream per PYNQ version" is a build per Vivado release: the one
 whose `.hwh` and IP versions that PYNQ's own overlays use. PYNQ 2.7 is the

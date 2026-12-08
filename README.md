@@ -6,7 +6,7 @@
   <a href="https://github.com/functions-lab/uhd-rfsoc/releases/latest"><img src="https://img.shields.io/github/v/release/functions-lab/uhd-rfsoc?label=Release&color=2f4f4f" alt="Latest release"></a>
   <a href="https://github.com/functions-lab/uhd-rfsoc-bitstream/releases"><img src="https://img.shields.io/badge/Bitstreams-prebuilt-e67e22" alt="Prebuilt bitstreams"></a>
   <a href="QUICK_START.md"><img src="https://img.shields.io/badge/UHD-4.6-1f6feb" alt="UHD 4.6"></a>
-  <a href="QUICK_START.md"><img src="https://img.shields.io/badge/PYNQ-2.7%20%7C%203.0%20%7C%203.1-8250df" alt="PYNQ 2.7, 3.0, 3.1"></a>
+  <a href="QUICK_START.md"><img src="https://img.shields.io/badge/PYNQ-2.7%20%7C%203.0%20%7C%203.1%20%7C%204.0-8250df" alt="PYNQ 2.7, 3.0, 3.1, 4.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-b8a133" alt="License: GPL-3.0-or-later"></a>
 </p>
 
@@ -89,7 +89,7 @@ for the carrier's zone on the RF port.
 
 ### Before you run
 
-- **Board:** a ZCU216, RFSoC 4x2 or ZCU111 running PYNQ 2.7, 3.0 or 3.1 (a ZCU208: PYNQ 3.0 or 3.1) ([how to flash it](QUICK_START.md#before-you-start-pynq-on-the-sd-card)), on the LAN, with a QSFP28 100G cable to the host.
+- **Board:** a ZCU216, RFSoC 4x2 or ZCU111 running PYNQ 2.7, 3.0 or 3.1 (a ZCU208: PYNQ 3.0 or 3.1; PYNQ 4.0 images exist for the RFSoC 4x2, ZCU208 and ZCU111, not the ZCU216; the PYNQ 4.0 bitstreams are built, not yet run on a PYNQ 4.0 image) ([how to flash it](QUICK_START.md#before-you-start-pynq-on-the-sd-card)), on the LAN, with a QSFP28 100G cable to the host.
 - **Host:** Linux (x86_64 or aarch64) with a ConnectX-5, -6 or -7 100G NIC. Tested with UHD 4.6, DPDK 23.11 and GNU Radio 3.10.
 - **Bitstreams:** prebuilt for every board and each PYNQ version it supports in [uhd-rfsoc-bitstream](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases). The setup fetches the one set your board needs.
 
