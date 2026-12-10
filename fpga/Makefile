@@ -27,6 +27,10 @@ PYNQ   ?= $(shell flow/versions.sh default)
 VIVADO_VERSION := $(shell flow/versions.sh vivado $(PYNQ) 2>/dev/null)
 BUILD_DIR ?= $(shell flow/versions.sh builddir $(PYNQ) $(BOARD) 2>/dev/null)
 OUT    := $(abspath $(BUILD_DIR))
+# Vivado's Tcl Store rewrites ~/.Xilinx/Vivado/tclapp/manifest.tcl at every
+# start, and a Vivado reading it at that moment dies with a bus error: the many
+# processes of one build do this to each other. No per-user data, no race.
+export XILINX_LOCAL_USER_DATA := no
 # what build.tcl / ladder.sh take from the environment
 V49_ENV = V49_VIVADO=$(VIVADO_VERSION) V49_PYNQ=$(PYNQ) V49_OUT=$(OUT)
 
