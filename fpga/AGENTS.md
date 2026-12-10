@@ -64,6 +64,10 @@ Rules and map of the FPGA side. `README.md` has the commands; each board's
   are never committed here: they are built locally and published in the
   uhd-rfsoc-bitstream repository (the `bitstreams/` submodule) and its
   releases.
+- The Makefile exports `XILINX_LOCAL_USER_DATA=no`: without it every Vivado
+  start rewrites `~/.Xilinx/Vivado/tclapp/manifest.tcl`, and one reading it at
+  that moment dies (bus error in `HTCTclApp::repo::updateManifest`, seen with
+  2025.2.1): a random IP run fails, or synthesis hangs on a dead worker.
 - The designs and `create_cmac_ip.tcl` name Vivado 2021.1's IP versions and
   stay so; every `xilinx.com:ip` VLNV goes through `v49_vlnv` (defined by
   `build.tcl`; identity when a design is sourced on its own), which
