@@ -72,13 +72,13 @@ The board's FPGA streams I/Q samples to the host over a 100 GbE link, a daemon o
 
 Each board offers several channel counts and sample rates ([Sampling rate options](#sampling-rate-options)).
 
-| Board | Converters | Channel counts (`channels=N`) | Max rate per channel | Carrier range |
-|---|---|---|---|---|
-| [**Xilinx RFSoC ZCU216**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu216.html) | 16T16R | 1, 2, 4, 8, 16 | 1250 MS/s | 0 .. 6000 MHz (first Nyquist zone 0 .. 1250 MHz) |
-| [**Real Digital RFSoC 4x2**](https://www.realdigital.org/hardware/rfsoc-4x2) | 2T4R | 1, 2 | 2500 MS/s | 0 .. 6000 MHz (first Nyquist zone 0 .. 2500 MHz) |
-| [**Xilinx RFSoC ZCU208**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu208.html) (not yet tested on a board) | 8T8R | 1, 2, 4, 8 | 2500 MS/s | 0 .. 6000 MHz (first Nyquist zone 0 .. 2500 MHz) |
-| [**Xilinx RFSoC ZCU111**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu111.html) | 8T8R | 1, 2, 4, 8 | 2000 MS/s | 0 .. 4000 MHz (first Nyquist zone 0 .. 2000 MHz) |
-| **Other Xilinx RFSoC boards** | Work in progress | | | |
+| Board | PYNQ | Converters | Channel counts (`channels=N`) | Max rate per channel | Carrier range |
+|---|---|---|---|---|---|
+| [**Xilinx RFSoC ZCU216**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu216.html) | 2.7, 3.0, 3.1, 4.0 | 16T16R | 1, 2, 4, 8, 16 | 1250 MS/s | 0 .. 6000 MHz (first Nyquist zone 0 .. 1250 MHz) |
+| [**Real Digital RFSoC 4x2**](https://www.realdigital.org/hardware/rfsoc-4x2) | 2.7, 3.0, 3.1, 4.0 | 2T4R | 1, 2 | 2500 MS/s | 0 .. 6000 MHz (first Nyquist zone 0 .. 2500 MHz) |
+| [**Xilinx RFSoC ZCU208**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu208.html) (not yet tested on a board) | 2.7, 3.0, 3.1, 4.0 | 8T8R | 1, 2, 4, 8 | 2500 MS/s | 0 .. 6000 MHz (first Nyquist zone 0 .. 2500 MHz) |
+| [**Xilinx RFSoC ZCU111**](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu111.html) | 2.7, 3.0, 3.1, 4.0 | 8T8R | 1, 2, 4, 8 | 2000 MS/s | 0 .. 4000 MHz (first Nyquist zone 0 .. 2000 MHz) |
+| **Other Xilinx RFSoC boards** |  | Work in progress | | | |
 
 The carrier range is the converters' analog bandwidth, whatever the sample
 rate. A carrier above the first Nyquist zone (half the converter rate
