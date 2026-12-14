@@ -6,11 +6,11 @@ steps. What the project is and what it can do: [README.md](README.md).
 You need:
 
 - **Board:** a [ZCU216](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu216.html)
-  or [RFSoC 4x2](https://www.realdigital.org/hardware/rfsoc-4x2) running PYNQ 2.7, 3.0, 3.1 or (RFSoC 4x2 only) 4.0, on the LAN,
+  or [RFSoC 4x2](https://www.realdigital.org/hardware/rfsoc-4x2) running PYNQ 2.7, 3.0, 3.1 or 4.0, on the LAN,
   with a QSFP28 100G cable to the host. No PYNQ on it yet:
   [flash the SD card](#before-you-start-pynq-on-the-sd-card) first.
   A [ZCU208](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu208.html)
-  (PYNQ 3.0, 3.1 or 4.0; zSFP28 cage, like the ZCU216) or a [ZCU111](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu111.html)
+  (PYNQ 2.7, 3.0, 3.1 or 4.0; zSFP28 cage, like the ZCU216) or a [ZCU111](https://www.amd.com/en/products/adaptive-socs-and-fpgas/evaluation-boards/zcu111.html)
   (PYNQ 2.7, 3.0, 3.1 or 4.0; four SFP28 cages: a QSFP28-to-4xSFP28 breakout cable)
   works the same way. The ZCU208 is not yet tested on a board.
 - **Host:** Linux (x86_64 or aarch64) with a ConnectX-5, -6 or -7
