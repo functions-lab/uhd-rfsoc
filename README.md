@@ -19,7 +19,8 @@
 
 ## News
 
-- 🔥 **2026-12-04**: [uhd-rfsoc v1.1](https://github.com/functions-lab/uhd-rfsoc/releases/tag/v1.1) adds the ZCU208 and ZCU111 boards and low sample rates support (down to ~1.9 MS/s per channel), with [prebuilt bitstreams](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases/tag/v1.1) for every supported board.
+- 🔥 **2026-12-13**: [uhd-rfsoc v1.2](https://github.com/functions-lab/uhd-rfsoc/releases/tag/v1.2) adds PYNQ 4.0 support, with [prebuilt bitstreams](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases/tag/v1.2) for PYNQ 4.0 on every supported board.
+- **2026-12-04**: [uhd-rfsoc v1.1](https://github.com/functions-lab/uhd-rfsoc/releases/tag/v1.1) adds the ZCU208 and ZCU111 boards and low sample rates support (down to ~1.9 MS/s per channel), with [prebuilt bitstreams](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases/tag/v1.1) for every supported board.
 - **2026-11-14**: [uhd-rfsoc v1.0](https://github.com/functions-lab/uhd-rfsoc/releases/tag/v1.0) is released, with [prebuilt bitstreams](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases/tag/v1.0) for every supported board.
 - **2026-11-13**: the paper, [uhd-rfsoc: Bringing Off-the-Shelf RFSoC Boards to Unmodified UHD Applications](https://arxiv.org/abs/2611.17723), is on arXiv.
 
@@ -89,7 +90,7 @@ for the carrier's zone on the RF port.
 
 ### Before you run
 
-- **Board:** a ZCU216, RFSoC 4x2 or ZCU111 running PYNQ 2.7, 3.0 or 3.1 (a ZCU208: PYNQ 3.0 or 3.1; PYNQ 4.0 images exist for the RFSoC 4x2, ZCU208 and ZCU111, not the ZCU216; the PYNQ 4.0 bitstreams are built, not yet run on a PYNQ 4.0 image) ([how to flash it](QUICK_START.md#before-you-start-pynq-on-the-sd-card)), on the LAN, with a QSFP28 100G cable to the host.
+- **Board:** a ZCU216, RFSoC 4x2, ZCU111 or ZCU208 running PYNQ 2.7, 3.0, 3.1 or 4.0 (the ZCU208 is not yet tested on a board) ([how to flash it](QUICK_START.md#before-you-start-pynq-on-the-sd-card)), on the LAN, with a QSFP28 100G cable to the host.
 - **Host:** Linux (x86_64 or aarch64) with a ConnectX-5, -6 or -7 100G NIC. Tested with UHD 4.6, DPDK 23.11 and GNU Radio 3.10.
 - **Bitstreams:** prebuilt for every board and each PYNQ version it supports in [uhd-rfsoc-bitstream](https://github.com/functions-lab/uhd-rfsoc-bitstream/releases). The setup fetches the one set your board needs.
 
