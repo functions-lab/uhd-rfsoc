@@ -2,8 +2,9 @@
 """core_sweep.py -- how few CPUs carry a full-duplex stream without loss.
 
 Counts underflows from the FPGA's events (benchmark_rate stops counting at the
-first burst ACK, which every restart after an underflow produces) and, as
-AGENTS.md here says, leaves out losses in the first second (cold start).
+first burst ACK, which every restart after an underflow produces) and leaves
+out, but prints, losses in the first second (cold start, AGENTS.md here) and
+in the last 16 RX packets (the stop of the stream).
 
 
 Runs UHD's benchmark_rate (every error threshold 0) with the module's I/O modes
@@ -205,10 +206,13 @@ def run(name, app, args, o, k):
     # cold start: losses in the first second do not count (AGENTS.md here); a
     # module that does not report them apart has every loss counted
     tc = re.search(r"losses in the first second: (\d+)", txt)
-    rg = re.search(r"gaps in the samples: (\d+) in the first second, (\d+) later", txt)
+    rg = re.search(r"gaps in the samples: (\d+) in the first second, (\d+) later, (\d+) in the last", txt)
     r["tx_cold"], r["rx_cold"] = int(tc[1]) if tc else 0, int(rg[1]) if rg else 0
     r["tx_late"] = r["fpga_undr"] + r["fpga_late"] - r["tx_cold"]
     r["rx_late"] = int(rg[2]) if rg else max(r["ovr"], int(r["drop"] > 0))
+    # the stop: benchmark_rate stops the stream while it receives, and a packet
+    # just before the last one may be missing then, in every io_mode
+    r["rx_stop"] = int(rg[3]) if rg else 0
     done = "Benchmark complete" in txt and all(r[x + "_pct"] > 99 for x in need)
     r["clean"] = done and not any(r[x + "_late"] for x in need)
     return r
@@ -280,7 +284,7 @@ def main():
                 open(o.out + "/results.jsonl", "a").write(json.dumps(r) + "\n")
                 print(f"{n:14s} {r['cpus']:2d} CPUs/{r['cores']} cores run {k}: {'CLEAN' if r['clean'] else 'LOSS '} "
                       f"rx {r['rx_pct']:.2f}% drop {r['drop']} O {r['ovr']} | tx {r['tx_pct']:.2f}% U {r['fpga_undr']} "
-                      f"L {r['fpga_late']} | cold rx {r['rx_cold']} tx {r['tx_cold']} | CPU {r.get('cpu', 0):.2f} other {r.get('other', 0):.2f}  {r.get('threads')}", flush=True)
+                      f"L {r['fpga_late']} | cold rx {r['rx_cold']} tx {r['tx_cold']} stop {r['rx_stop']} | CPU {r.get('cpu', 0):.2f} other {r.get('other', 0):.2f}  {r.get('threads')}", flush=True)
             bad += sum(not r["clean"] for r in rs)
     finally:
         if not o.as_is:

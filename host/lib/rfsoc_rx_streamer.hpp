@@ -286,6 +286,10 @@ private:
     std::vector<std::unique_ptr<dpdk_sink>> _dpdk_sinks;
     std::unique_ptr<dpdk::rx_session> _dpdk_rx;
     uint64_t _gaps_cold = 0, _gaps_later = 0; // rx stats: cold start vs sustained
+    //! rx stats: packets delivered before each of the last kGapAtKeep gaps, to
+    //! tell a gap at the stop of the stream (its last packets) from a loss
+    static constexpr size_t kGapAtKeep = 16;
+    uint64_t _gap_at[kGapAtKeep] = {}, _pkts_seen = 0;
     bool _pin      = false; // inline: each streaming thread gets its own CPU
     bool _inline   = false; // io_mode=inline: recv() polls the NIC itself
     double _nap_us = 0;     // io_nap_us

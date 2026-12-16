@@ -309,6 +309,16 @@ so a buffer is reused while it is still in L3 -- see both device args.
   workers. One SMT core for both directions held up to 2 x 833 MS/s (10 s
   runs 3 / 3, 60 s 3 / 5). On that host `io_mode=shared`, `rx_workers=auto`
   and `io_nap_us` were not clean at this rate over 60 s.
+  On an aarch64 host (10 fast and 10 efficient cores, no SMT, an L3 per 5 + 5
+  of them), same stream, no loss inside any run: the two workers 5 / 5 at 10 s
+  and 5 / 5 at 60 s at 2.0 CPUs of CPU time, the same without them or with
+  them on efficient cores, and 3.4 CPUs with all four threads on efficient
+  cores; the split layout with one worker per direction, all in one L3, 5 / 5
+  and 5 / 5 at 4.0; the module's defaults 5 / 5 and 4 / 5 at 9.3. Keep the
+  threads and workers of a stream within one L3.
+  At the stop, 1-4 RX packets just before the last one can be missing (in
+  `inline` and `split`, about one run in five with `inline`; cause not known),
+  which `bench_strict.sh` fails and `core_sweep.py` prints as `stop`.
   `benchmark/core_sweep.py` runs these comparisons.
 
 ## Device arguments

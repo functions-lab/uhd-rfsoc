@@ -336,7 +336,11 @@ void rx_streamer_impl::shutdown()
         ZLOG_INFO("RX stats: the application did not call recv() for > 10 ms " << _gap10 << " times (> 50 ms "
                   << _gap50 << ", > 100 ms " << _gap100 << "); recv() calls > 10 ms: " << _call10
                   << (g.empty() ? std::string() : "; largest: " + g));
-        ZLOG_INFO("RX stats: gaps in the samples: " << _gaps_cold << " in the first second, " << _gaps_later << " later");
+        uint64_t at_stop = 0;
+        for (uint64_t i = 0; i < std::min<uint64_t>(_gaps_later, kGapAtKeep); i++)
+            at_stop += _pkts_seen - _gap_at[i] <= 16 ? 1 : 0;
+        ZLOG_INFO("RX stats: gaps in the samples: " << _gaps_cold << " in the first second, "
+                  << _gaps_later - at_stop << " later, " << at_stop << " in the last 16 packets (the stop)");
     }
     if (_recv_calls) {
         const double tot = double(_ns_recv) / 1e9;
@@ -619,8 +623,12 @@ bool rx_streamer_impl::_fetch(wire& c, clk::time_point deadline, bool block)
                 c.gap_tsf     = c.expected_tsf;
             }
             c.gaps++;
-            if (_rx_stats)
-                (clk::now() - _first_call < std::chrono::seconds(1) ? _gaps_cold : _gaps_later)++;
+            if (_rx_stats) {
+                if (clk::now() - _first_call < std::chrono::seconds(1))
+                    _gaps_cold++;
+                else
+                    _gap_at[_gaps_later++ % kGapAtKeep] = _pkts_seen;
+            }
             // what the gap looked like (the first few per stream): a missing
             // packet, a burst boundary, or a reorder
             if (_gap_logs < 4) {
@@ -633,6 +641,7 @@ bool rx_streamer_impl::_fetch(wire& c, clk::time_point deadline, bool block)
         }
         c.expected_tsf   = s.tsf + uint64_t(s.nsamps) * tps;
         c.expected_valid = not s.eob;
+        _pkts_seen++;
 
         const bool pkt_sob = s.sob, pkt_eob = s.eob;
         if (pkt_sob) {
