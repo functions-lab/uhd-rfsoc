@@ -1197,7 +1197,13 @@ void rfsoc_device::_make_pool(const device_addr_t& args)
     const bool own_lcores     = args.has_key("dpdk_rx_cores") or args.has_key("dpdk_tx_core")
                             or args.has_key("dpdk_main_core");
     const size_t def_nw = (own_lcores or L.workers.empty()) ? 4 : L.workers.size();
-    const long long nw  = parse_ll(args.get("rx_workers", std::to_string(def_nw)), "rx_workers");
+    // auto: the default set, of which each streamer uses what its rate needs
+    _st->auto_workers    = args.get("rx_workers", "") == "auto";
+    _st->worker_headroom = std::max(1.0, parse_double(args.get("worker_headroom", "2.0"), "worker_headroom"));
+    const size_t auto_nw = args.has_key("worker_cpus") ? parse_cpus(args["worker_cpus"], "worker_cpus").size() : def_nw;
+    const long long nw   = _st->auto_workers
+                               ? (long long)auto_nw
+                               : parse_ll(args.get("rx_workers", std::to_string(def_nw)), "rx_workers");
     _st->par_min_slots =
         size_t(std::max(1LL, parse_ll(args.get("par_min_slots", "16384"), "par_min_slots")));
     if (nw <= 0) {
@@ -1255,7 +1261,10 @@ void rfsoc_device::_make_pool(const device_addr_t& args)
                 _worker_cpus.insert(c);
         } else {
             for (long long i = 0; i < ntw; i++)
-                tcpus.push_back(cpus[size_t(i) % cpus.size()]);
+                // auto: from the other end, so few RX and few TX workers
+                // do not meet on one CPU
+                tcpus.push_back(cpus[_st->auto_workers ? cpus.size() - 1 - size_t(i) % cpus.size()
+                                                       : size_t(i) % cpus.size()]);
         }
         _st->tx_pool = std::make_shared<worker_pool>(tcpus, spin);
     }
@@ -1313,9 +1322,12 @@ void rfsoc_device::_place_app(const device_addr_t& args)
         }
         const dpdk::cpu_layout& L = dpdk::default_layout();
         std::set<unsigned> busy(_worker_cpus);
-        for (unsigned c : parse_cpus(args.get("dpdk_rx_cores", dpdk::cpu_list(L.rx)), "dpdk_rx_cores"))
-            busy.insert(c);
-        busy.insert(parse_cpus(args.get("dpdk_tx_core", std::to_string(L.tx)), "dpdk_tx_core").at(0));
+        const auto mode = dpdk::io_mode_of(args);
+        if (mode != dpdk::io_mode::in_line)
+            for (unsigned c : parse_cpus(args.get("dpdk_rx_cores", dpdk::cpu_list(L.rx)), "dpdk_rx_cores"))
+                busy.insert(c);
+        if (mode == dpdk::io_mode::split)
+            busy.insert(parse_cpus(args.get("dpdk_tx_core", std::to_string(L.tx)), "dpdk_tx_core").at(0));
         std::set<unsigned> busy_cores(busy); // with their hyperthread siblings
         for (unsigned c : busy)
             for (unsigned s : cpus_of_file("/sys/devices/system/cpu/cpu" + std::to_string(c)

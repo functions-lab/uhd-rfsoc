@@ -256,11 +256,32 @@ rx_streamer_impl::rx_streamer_impl(
             sinks.push_back(k.get());
             _dpdk_sinks.push_back(std::move(k));
         }
+        _inline  = dpdk::io_mode_of(_st->args) == dpdk::io_mode::in_line;
+        _nap_us  = dpdk::io_nap_us(_st->args);
+        _pin     = _inline and _st->args.get("app_cpus", "") != "all";
+        if (_st->auto_workers and _st->pool)
+            _size_pool();
         _dpdk_rx = dpdk::start_rx(_st->dpdk, ifc.ip, port_base, sinks);
     } catch (...) {
         shutdown();
         throw;
     }
+}
+
+void rx_streamer_impl::_size_pool()
+{
+    // this stream's kernel on one batch of scratch packets, in this thread
+    const size_t n = _spp / _nchan, pkts = 32;
+    std::vector<uint8_t> in(pkts * _spp * _otw->slot_bytes + 64, 0);
+    std::vector<std::vector<uint8_t>> out(_dev_chans.size(), std::vector<uint8_t>(pkts * n * 16 + 64, 0));
+    void* outs[kMaxChans] = {};
+    for (size_t i = 0; i < out.size(); i++)
+        outs[i] = out[i].data();
+    const double rate = measure_rate(double(pkts * _spp), [&] {
+        for (size_t p = 0; p < pkts; p++)
+            (*_kern)(in.data() + p * _spp * _otw->slot_bytes, 0, n, outs, p * n);
+    });
+    _st->size_pool(*_st->pool, "RX", _st->get_rx_rate(0) * double(_nchan), rate);
 }
 
 rx_streamer_impl::~rx_streamer_impl()
@@ -315,6 +336,7 @@ void rx_streamer_impl::shutdown()
         ZLOG_INFO("RX stats: the application did not call recv() for > 10 ms " << _gap10 << " times (> 50 ms "
                   << _gap50 << ", > 100 ms " << _gap100 << "); recv() calls > 10 ms: " << _call10
                   << (g.empty() ? std::string() : "; largest: " + g));
+        ZLOG_INFO("RX stats: gaps in the samples: " << _gaps_cold << " in the first second, " << _gaps_later << " later");
     }
     if (_recv_calls) {
         const double tot = double(_ns_recv) / 1e9;
@@ -410,6 +432,25 @@ void rx_streamer_impl::_wait(clk::time_point until, Pred pred)
             ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count());
         }
     } acc{_ns_wait, t0};
+    if (_inline) { // nobody else fills the rings
+        unsigned idle = 0;
+        while (_running.load(std::memory_order_relaxed)) {
+            const bool any = _dpdk_rx->poll();
+            if (pred())
+                return;
+            if (any) {
+                idle = 0;
+                continue;
+            }
+            if ((++idle & 15) == 0 and clk::now() >= until)
+                return;
+            if (_nap_us > 0 and idle > 1) // let packets gather: one wake-up for many
+                dpdk::nap(_nap_us);
+            else
+                cpu_relax();
+        }
+        return;
+    }
     for (int i = 0; i < 256; i++) {
         if (pred())
             return;
@@ -578,6 +619,8 @@ bool rx_streamer_impl::_fetch(wire& c, clk::time_point deadline, bool block)
                 c.gap_tsf     = c.expected_tsf;
             }
             c.gaps++;
+            if (_rx_stats)
+                (clk::now() - _first_call < std::chrono::seconds(1) ? _gaps_cold : _gaps_later)++;
             // what the gap looked like (the first few per stream): a missing
             // packet, a burst boundary, or a reorder
             if (_gap_logs < 4) {
@@ -781,10 +824,10 @@ void rx_streamer_impl::_convert(const buffs_type& buffs)
             _job_outs[j] = buffs[j];
         const size_t total = _seg_samps;
         worker_pool* pool  = _st->pool.get();
-        if (pool and total * _nchan >= _st->par_min_slots) {
+        if (pool and pool->active() and total * _nchan >= _st->par_min_slots) {
             // disjoint output ranges, at least par_min_slots / 4 slots each,
             // in multiples of 64 samples
-            const size_t parts = pool->workers() + 1;
+            const size_t parts = pool->active() + 1;
             size_t chunk       = std::max((total + parts - 1) / parts,
                 std::max<size_t>(1, _st->par_min_slots / 4 / _nchan));
             chunk              = (chunk + 63) / 64 * 64;
@@ -813,6 +856,8 @@ size_t rx_streamer_impl::recv(const buffs_type& buffs,
     const double timeout,
     const bool one_packet)
 {
+    if (_pin)
+        dpdk::pin_streaming_thread();
     dpdk::register_thread(); // a per-thread mbuf cache for releasing slots
     if (_has_held.load()) { // a chain opened "now" is sent when it is read
         std::lock_guard<std::mutex> l(_burst_mutex);
@@ -826,6 +871,9 @@ size_t rx_streamer_impl::recv(const buffs_type& buffs,
     if (nsamps == 0)
         return 0;
     const auto t_call = clk::now();
+    if (_inline) // take what came since the last call off the NIC's short rings
+        for (int i = 0; i < 16 and _dpdk_rx->poll(); i++) {
+        }
     if (_rx_stats) {
         if (_recv_calls == 0)
             _first_call = t_call;

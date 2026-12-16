@@ -43,6 +43,13 @@ public:
     {
         return _threads.size();
     }
+    //! the first n workers take part in run() from now on, the others sleep
+    //! (all of them until this is called)
+    void set_active(size_t n);
+    size_t active() const
+    {
+        return _active.load(std::memory_order_relaxed);
+    }
     //! run fn(ctx, t) for t = 0..ntasks-1 (ntasks < 65536), in parallel;
     //! returns when all are done
     void run(size_t ntasks, task_fn fn, void* ctx);
@@ -68,6 +75,7 @@ private:
     alignas(64) std::atomic<uint64_t> _state{0}; // gen[63:48] | ntasks[47:32] | next[31:0]
     alignas(64) std::atomic<uint32_t> _done{0};
     alignas(64) std::atomic<uint32_t> _wake{0}; // futex word
+    alignas(64) std::atomic<uint32_t> _active{0}; // futex word of the parked workers
     std::atomic<int> _sleepers{0};
     std::atomic<task_fn> _fn{nullptr};
     std::atomic<void*> _ctx{nullptr};

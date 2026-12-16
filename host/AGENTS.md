@@ -285,10 +285,36 @@ so a buffer is reused while it is still in L3 -- see both device args.
   the cases near the link rate: the FPGA's 4 MiB TX buffer covers 0.35 ms of
   host stall at 97 % of the link.
 
+* **Fewer CPUs: `io_mode=inline`** (opt-in). No polling lcore: `recv()`
+  polls the RX queues and `send()` the TX side in the application's own
+  threads, so one core receives, converts and recycles a buffer while it is
+  in its cache. Each streaming thread is pinned to a CPU of its own out of
+  `app_cpus` (two on one CPU lose data within a time slice). One conversion
+  worker per direction, on a core of its own, helps a call that has at least
+  `par_min_slots` to convert, i.e. catches up after a stall; it idles
+  otherwise. Four cores, a(1)..a(4) the first threads of four of them:
+  `io_mode=inline,app_cpus=a1:a2,rx_workers=1,worker_cpus=a3,tx_workers=1,`
+  `tx_worker_cpus=a4,tx_max_pkts=256,num_recv_frames=1024`.
+  Nothing empties the NIC while the application is outside `recv()`: the RX
+  descriptors (~0.8 ms at 80 Gb/s) and the FPGA's TX buffer (~0.35 ms) are
+  all the slack, so do heavy processing in another thread. A longer ring does
+  not buy more: `dpdk_rxd=4096` leaves L3 and RX fell to half the rate.
+  Measured on a 6-core / 12-thread x86 host at 2 x 1250 MS/s sc16 duplex,
+  every loss counted from the FPGA and the RX gaps, cold start included: with
+  the two workers 8 / 8 (10 s) and 7 / 8 (60 s) runs clean at 2.1 CPUs of CPU
+  time, without them 5 / 8 at 60 s; the full-rate duplex layout above 2 / 4 at
+  60 s with the same script at 6 CPUs. fc32 in the application needs the
+  workers. One SMT core for both directions held up to 2 x 833 MS/s (10 s
+  runs 3 / 3, 60 s 3 / 5). On that host `io_mode=shared`, `rx_workers=auto`
+  and `io_nap_us` were not clean at this rate over 60 s.
+  `benchmark/core_sweep.py` runs these comparisons.
+
 ## Device arguments
 
 | arg | default | meaning |
 |---|---|---|
+| `io_mode` | `split` | who polls the NIC. `split`: one lcore for RX, one for TX and the TX status queue. `inline`: none, `recv()` and `send()` do (above); `tx_host_queue_us` is 0 then. `shared` (experimental): one lcore, `dpdk_rx_cores`' first CPU, for both directions |
+| `io_nap_us` | 0 | experimental: a poller that finds nothing sleeps this long instead of polling on. Saves CPU time at low rates; lost data at the link rate |
 | `type` | | `rfsoc` (any board this module serves). The names from before the rename still work: `zcu216` (any board) and `rfsoc4x2` (RFSoC 4x2 boards only); a device is reported with the type it was asked for. With any other `type` the module returns nothing without touching the network. |
 | `addr` | broadcast | board management IP (control). Without it, discovery broadcasts on every IPv4 interface for 150 ms (`find_timeout=`) and each board answers with the address it was reached on. If UDP discovery is filtered, `type=rfsoc,addr=` falls back to `info` over TCP. |
 | `serial`, `name`, `product` | | filter discovery results (`product=zcu216` or `rfsoc4x2`: the board kind) |
@@ -337,6 +363,7 @@ so a buffer is reused while it is still in L3 -- see both device args.
 | `dpdk_rxd`, `dpdk_txd` | RX: 1024 / RX queues (512 at nports=2), TX: 4096 | NIC descriptors per RX queue / of the TX queue. RX is kept short on purpose: the buffers the NIC fills must still be in L3 when it refills them (with the LIFO RX pool), or recv() reads them from DRAM and their dead dirty lines are written back -- 16ch sc16 RX at 12 GB/s passes strict with 2 x 512 and 2 x 256, falls to ~67 % with 2 x 1024 on a 15 MB L3. |
 | `dpdk_tx_pool_ops`, `dpdk_rx_pool_ops` | `stack`, `stack` | DPDK mempool drivers of the TX / RX mbuf pools. TX `stack` (LIFO) reuses the most recently freed mbuf, still in L3: `send()` allocates from a non-lcore thread, so a ring hands it the coldest of ~12k mbufs and every packet write first reads its lines from DRAM -- on one DIMM channel sc16 TX at 12 GB/s went 54 % -> 100 %. RX `stack` with the short RX rings (`dpdk_rxd`) rewrites a just-consumed buffer while it is in L3 (either change alone leaves 16ch sc16 RX at ~65 %; together: strict PASS at 12 GB/s). `ring` = DPDK's default. |
 | `rx_workers` | one per core from C2 on (fast cores only on big.LITTLE; 4 if lcores are given) | conversion worker threads for `recv()` and `send()` (one pool per device; 0 = everything in the application thread) |
+| `rx_workers=auto`, `worker_headroom` | -, 2.0 | experimental: each streamer times its own conversion kernel and uses only as many of the workers as its rate x `worker_headroom` needs, the others sleep; TX takes its workers from the other end of the CPU list |
 | `worker_cpus` | first thread of C2, C3, ... | CPUs the workers are pinned to (`8-11`, `8:9:10:11`); with explicit lcores: the last `rx_workers` online CPUs that are neither lcores nor `dpdk_main_core` |
 | `tx_workers`, `tx_worker_cpus` | as `rx_workers` / `worker_cpus` | send()'s own worker pool. `worker_pool::run()` executes a second concurrent caller inline, so simultaneous RX and TX need one pool each; split the cores for full-rate duplex. |
 | `worker_spin_us` | 200 | a worker busy-waits this long after its last task before it sleeps (futex) |

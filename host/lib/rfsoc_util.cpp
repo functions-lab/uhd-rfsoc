@@ -2,6 +2,8 @@
 // uhd_rfsoc -- helpers: strings, TCP control client, discovery, interfaces.
 //
 #include "rfsoc_common.hpp"
+#include "rfsoc_pool.hpp"
+#include <algorithm>
 #include <uhd/transport/if_addrs.hpp>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -704,6 +706,31 @@ local_iface dev_state::host_data_iface()
     _iface       = ifc;
     _iface_valid = true;
     return _iface;
+}
+
+double measure_rate(double slots, const std::function<void()>& fn)
+{
+    using clk     = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    double best   = 1e9; // the fastest pass: preemptions only add time
+    // the first ms lets the clock ramp up and the SIMD units wake
+    for (int i = 0; i < 8 or clk::now() - t0 < std::chrono::milliseconds(3); i++) {
+        const auto a = clk::now();
+        fn();
+        best = std::min(best, std::chrono::duration<double>(clk::now() - a).count());
+    }
+    return slots / std::max(best, 1e-9);
+}
+
+void dev_state::size_pool(worker_pool& p, const char* dir, double need, double one)
+{
+    // the calling thread converts too
+    const size_t threads = size_t(std::max(1.0, std::ceil(need * worker_headroom / one)));
+    p.set_active(threads - 1);
+    ZLOG_INFO(dir << " workers: " << need / 1e9 << " GS/s of slots, one thread converts " << one / 1e9
+                  << " GS/s from cache, headroom " << worker_headroom << " -> " << threads
+                  << " thread(s) = the application's + " << p.active() << " of " << p.workers()
+                  << " worker(s)");
 }
 
 } // namespace rfsoc

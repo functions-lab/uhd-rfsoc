@@ -132,7 +132,7 @@ private:
         //! end are kept, not only its start-up
         static constexpr size_t kEvKeep = 256;
         std::vector<event> events; // size kEvKeep when on, never grown on the lcore
-        uint64_t ev_total = 0;
+        uint64_t ev_total = 0, ev_cold = 0; // ev_cold: in the first second after the first send()
         //! lead of every timed burst start: its TSF minus the FPGA time when
         //! send() handed its first packet over (estimated from the last status
         //! packet, _fpga_now); how far ahead of the FPGA the application runs
@@ -243,6 +243,11 @@ private:
     int _src_fd = -1;
     //! packets are built in mbufs and sent by the DPDK TX lcore
     std::unique_ptr<dpdk::tx_session> _dpdk_tx;
+    bool _pin      = false; // inline: each streaming thread gets its own CPU
+    bool _inline   = false; // io_mode=inline: send() polls the TX side itself
+    double _nap_us = 0;     // io_nap_us
+    std::atomic<int64_t> _last_poll_ns{0}; // inline: when send() last polled
+    void _size_pool();      //!< rx_workers=auto
     std::atomic<bool> _running{true};
     bool _shut = false;
     double _drain_timeout = 2.0;
