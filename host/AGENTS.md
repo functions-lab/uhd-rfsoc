@@ -302,8 +302,10 @@ so a buffer is reused while it is still in L3 -- see both device args.
   Measured on a 6-core / 12-thread x86 host at 2 x 1250 MS/s sc16 duplex,
   every loss counted from the FPGA and the RX gaps, cold start included: with
   the two workers 8 / 8 (10 s) and 7 / 8 (60 s) runs clean at 2.1 CPUs of CPU
-  time, without them 5 / 8 at 60 s; the full-rate duplex layout above 2 / 4 at
-  60 s with the same script at 6 CPUs. fc32 in the application needs the
+  time, without them 5 / 9 at 60 s. The full-rate duplex layout above, at 6
+  CPUs of CPU time: 3 / 9 at 60 s with the same script, 3 / 4 with
+  `bench_strict.sh` (8 / 8 at 10 s); the difference is not explained, and the
+  PC was not idle, so compare the two with one script before relying on it. fc32 in the application needs the
   workers. One SMT core for both directions held up to 2 x 833 MS/s (10 s
   runs 3 / 3, 60 s 3 / 5). On that host `io_mode=shared`, `rx_workers=auto`
   and `io_nap_us` were not clean at this rate over 60 s.
