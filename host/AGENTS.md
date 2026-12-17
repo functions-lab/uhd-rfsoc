@@ -306,12 +306,12 @@ so a buffer is reused while it is still in L3 -- see both device args.
   CPUs of CPU time; the full-rate duplex layout above 6 / 7, 4 / 5 and 0 / 1
   (1-2 underflows, 2 gaps) at 7.4-8.2. With other programs on the same CPUs
   neither holds: a 4 ms preemption of a streaming thread loses data.
-  Known defect: at this rate a burst that follows the end of a `num_more`
-  chain can be lost whole. The board streams on for > 1 ms past the chain's
-  end, nothing reads the ring between two `recv()` calls, and the NIC drops
-  what follows (`imissed`); `tools/uhd_semantics.py` fails `broken` and
-  `chain_late`. `dpdk_rxd=1024` avoids it, but 1 of 3 60 s runs then had gaps
-  (0 of 3 at 512); `io_mode=split` is not affected. fc32 in the application needs the
+  `issue_stream_cmd()` keeps polling the NIC while it waits for the daemon's
+  reply (~1 ms, longer than the ring lasts): the board streams on for > 1 ms
+  past the end of a `num_more` chain, and until a stop takes effect. What is
+  still missing in that discarded rest is not reported as an overflow (it
+  used to end the application's next burst). `tools/uhd_semantics.py`
+  `broken`, `broken_idle` and `chain_late` check it. fc32 in the application needs the
   workers. One SMT core for both directions held up to 2 x 833 MS/s (10 s
   runs 3 / 3, 60 s 3 / 5). On that host `io_mode=shared`, `rx_workers=auto`
   and `io_nap_us` were not clean at this rate over 60 s.
@@ -322,9 +322,10 @@ so a buffer is reused while it is still in L3 -- see both device args.
   cores; the split layout with one worker per direction, all in one L3, 5 / 5
   and 5 / 5 at 4.0; the module's defaults 5 / 5 and 4 / 5 at 9.3. Keep the
   threads and workers of a stream within one L3.
-  At the stop, 1-4 RX packets just before the last one can be missing (in
-  `inline` and `split`, about one run in five with `inline`; cause not known),
-  which `bench_strict.sh` fails and `core_sweep.py` prints as `stop`.
+  At the stop of a `split` stream, 1-4 RX packets just before the last one can
+  be missing (rare; cause not known), which `bench_strict.sh` fails and
+  `core_sweep.py` prints as `stop`. With `inline` the reply wait above was the
+  cause: 9 of 9 1-channel 2500 MS/s runs before, 0 of 9 since.
   `benchmark/core_sweep.py` runs these comparisons.
 
 ## Device arguments

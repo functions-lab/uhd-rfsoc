@@ -157,8 +157,9 @@ class rx_session
 {
 public:
     virtual ~rx_session() = default;
-    //! io_mode=inline: poll every queue once (the recv() thread only); true
-    //! if a packet came. Does nothing in the other modes.
+    //! io_mode=inline: poll every queue once; true if a packet came. Any
+    //! thread; false at once while another one polls. Does nothing in the
+    //! other modes.
     virtual bool poll() = 0;
 };
 std::unique_ptr<rx_session> start_rx(const port_sptr& p,

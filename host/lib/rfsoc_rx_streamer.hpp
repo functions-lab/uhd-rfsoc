@@ -285,6 +285,7 @@ private:
     // the lcores fill the port rings through these
     std::vector<std::unique_ptr<dpdk_sink>> _dpdk_sinks;
     std::unique_ptr<dpdk::rx_session> _dpdk_rx;
+    std::vector<std::string> _stream_cmd(const std::string& line);
     uint64_t _gaps_cold = 0, _gaps_later = 0; // rx stats: cold start vs sustained
     //! rx stats: packets delivered before each of the last kGapAtKeep gaps, to
     //! tell a gap at the stop of the stream (its last packets) from a loss

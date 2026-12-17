@@ -81,12 +81,17 @@ public:
     //! stripped). Throws uhd::runtime_error on "ERR ..." and uhd::io_error on
     //! a broken connection or timeout. Thread-safe.
     //! timeout_s < 0: the client's default (ctrl_timeout).
-    std::string call(const std::string& line, double timeout_s = -1.0);
-    std::vector<std::string> call_tokens(const std::string& line, double timeout_s = -1.0);
+    //! idle: called over and over while waiting (the wait spins then); what
+    //! the calling thread must keep doing meanwhile. It must not throw.
+    using idle_fn = std::function<void()>;
+    std::string call(
+        const std::string& line, double timeout_s = -1.0, const idle_fn& idle = idle_fn());
+    std::vector<std::string> call_tokens(
+        const std::string& line, double timeout_s = -1.0, const idle_fn& idle = idle_fn());
     double call_double(const std::string& line, double timeout_s = -1.0);
 
 private:
-    std::string _read_line(const std::string& cmd, double timeout_s);
+    std::string _read_line(const std::string& cmd, double timeout_s, const idle_fn& idle);
     //! UHD_RFSOC_CTRL_TRACE=1: every request timed (incl. the wait for the
     //! connection's mutex), a log line for each one slower than 5 ms with the
     //! calling thread's name, and per command the count, total and maximum at

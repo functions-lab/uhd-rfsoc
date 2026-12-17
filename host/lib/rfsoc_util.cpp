@@ -243,7 +243,8 @@ ctrl_client::~ctrl_client()
         ::close(_fd);
 }
 
-std::string ctrl_client::_read_line(const std::string& cmd, double timeout_s)
+std::string ctrl_client::_read_line(
+    const std::string& cmd, double timeout_s, const idle_fn& idle)
 {
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -265,7 +266,9 @@ std::string ctrl_client::_read_line(const std::string& cmd, double timeout_s)
             throw uhd::io_error("rfsoc: timeout waiting for reply to '" + cmd + "'");
         }
         pollfd p{_fd, POLLIN, 0};
-        const int rc = ::poll(&p, 1, int(left));
+        if (idle)
+            idle();
+        const int rc = ::poll(&p, 1, idle ? 0 : int(left));
         if (rc < 0 and errno == EINTR)
             continue;
         if (rc <= 0)
@@ -281,7 +284,7 @@ std::string ctrl_client::_read_line(const std::string& cmd, double timeout_s)
     }
 }
 
-std::string ctrl_client::call(const std::string& line, double timeout_s)
+std::string ctrl_client::call(const std::string& line, double timeout_s, const idle_fn& idle)
 {
     const auto t_start = std::chrono::steady_clock::now();
     struct trace_t
@@ -310,7 +313,11 @@ std::string ctrl_client::call(const std::string& line, double timeout_s)
             }
         }
     } trace{this, line, t_start};
-    std::lock_guard<std::mutex> lock(_mutex);
+    std::unique_lock<std::mutex> lock(_mutex, std::defer_lock);
+    while (idle and not lock.try_lock())
+        idle();
+    if (not lock.owns_lock())
+        lock.lock();
     if (_broken)
         throw uhd::io_error("rfsoc: control connection is broken; recreate the device");
     const std::string msg = line + "\n";
@@ -325,7 +332,7 @@ std::string ctrl_client::call(const std::string& line, double timeout_s)
         }
         off += size_t(n);
     }
-    const std::string reply = _read_line(line, timeout_s < 0.0 ? _timeout : timeout_s);
+    const std::string reply = _read_line(line, timeout_s < 0.0 ? _timeout : timeout_s, idle);
     ZLOG_TRACE("ctrl> " << line << "  < " << reply);
     if (reply == "OK")
         return "";
@@ -337,9 +344,10 @@ std::string ctrl_client::call(const std::string& line, double timeout_s)
     throw uhd::runtime_error("rfsoc: malformed reply to '" + line + "': '" + reply + "'");
 }
 
-std::vector<std::string> ctrl_client::call_tokens(const std::string& line, double timeout_s)
+std::vector<std::string> ctrl_client::call_tokens(
+    const std::string& line, double timeout_s, const idle_fn& idle)
 {
-    return split(call(line, timeout_s), ' ', false);
+    return split(call(line, timeout_s, idle), ' ', false);
 }
 
 double ctrl_client::call_double(const std::string& line, double timeout_s)

@@ -618,25 +618,29 @@ bool rx_streamer_impl::_fetch(wire& c, clk::time_point deadline, bool block)
                 p->pop();
                 continue;
             }
-            if (not c.gap_pending) {
-                c.gap_pending = true;
-                c.gap_tsf     = c.expected_tsf;
-            }
-            c.gaps++;
-            if (_rx_stats) {
-                if (clk::now() - _first_call < std::chrono::seconds(1))
-                    _gaps_cold++;
-                else
-                    _gap_at[_gaps_later++ % kGapAtKeep] = _pkts_seen;
-            }
-            // what the gap looked like (the first few per stream): a missing
-            // packet, a burst boundary, or a reorder
-            if (_gap_logs < 4) {
-                _gap_logs++;
-                ZLOG_WARN("RX: gap: expected TSF " << c.expected_tsf << ", got " << s.tsf << " (+"
-                          << (s.tsf - c.expected_tsf) / std::max<uint64_t>(1, tps)
-                          << " samples/ch) on UDP port " << p->port << "; packet sob " << s.sob
-                          << " eob " << s.eob << " nsamps " << s.nsamps);
+            // the rest of an ended chain or burst is thrown away below: samples
+            // missing there were not asked for, so they are no loss
+            if (not c.discard_to_eob) {
+                if (not c.gap_pending) {
+                    c.gap_pending = true;
+                    c.gap_tsf     = c.expected_tsf;
+                }
+                c.gaps++;
+                if (_rx_stats) {
+                    if (clk::now() - _first_call < std::chrono::seconds(1))
+                        _gaps_cold++;
+                    else
+                        _gap_at[_gaps_later++ % kGapAtKeep] = _pkts_seen;
+                }
+                // what the gap looked like (the first few per stream): a missing
+                // packet, a burst boundary, or a reorder
+                if (_gap_logs < 4) {
+                    _gap_logs++;
+                    ZLOG_WARN("RX: gap: expected TSF " << c.expected_tsf << ", got " << s.tsf << " (+"
+                              << (s.tsf - c.expected_tsf) / std::max<uint64_t>(1, tps)
+                              << " samples/ch) on UDP port " << p->port << "; packet sob " << s.sob
+                              << " eob " << s.eob << " nsamps " << s.nsamps);
+                }
             }
         }
         c.expected_tsf   = s.tsf + uint64_t(s.nsamps) * tps;
@@ -1028,6 +1032,21 @@ void rx_streamer_impl::_resync_if_reloaded()
     _generation = g;
 }
 
+//! One stream command to the daemon. With io_mode=inline this thread keeps the
+//! NIC's short rings empty while it waits (~1 ms, longer than they last at the
+//! link rate): the rest of an ended num_more chain still arrives, and the new
+//! burst may before the reply does. recv() cannot do it: it may be this thread,
+//! or blocked on _burst_mutex.
+std::vector<std::string> rx_streamer_impl::_stream_cmd(const std::string& line)
+{
+    if (not _inline)
+        return _st->ctrl->call_tokens(line);
+    dpdk::register_thread();
+    for (int i = 0; i < 64 and _dpdk_rx->poll(); i++) {
+    }
+    return _st->ctrl->call_tokens(line, -1.0, [this] { _dpdk_rx->poll(); });
+}
+
 void rx_streamer_impl::issue_stream_cmd(const uhd::stream_cmd_t& cmd)
 {
     _resync_if_reloaded();
@@ -1044,7 +1063,7 @@ void rx_streamer_impl::issue_stream_cmd(const uhd::stream_cmd_t& cmd)
     if (cmd.stream_mode == sc::STREAM_MODE_STOP_CONTINUOUS) {
         _held     = held_cmd{};
         _has_held = false;
-        _st->ctrl->call("stream_cmd 0 stop_cont 0 1 0");
+        _stream_cmd("stream_cmd 0 stop_cont 0 1 0");
         _w.pending.clear();
         _w.chain           = CH_NONE;
         _w.chain_end_valid = false;
@@ -1121,7 +1140,7 @@ void rx_streamer_impl::_issue_locked(
                        + (now ? "1" : "0") + " " + std::to_string(ticks);
     if (cont)
         line += " cont=1";
-    const auto rep    = _st->ctrl->call_tokens(line);
+    const auto rep    = _stream_cmd(line);
     const bool joined = cont and not rep.empty() and rep[0] == "cont";
     b.timed           = not now;
     b.start           = ticks;

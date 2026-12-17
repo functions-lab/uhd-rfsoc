@@ -959,6 +959,7 @@ public:
     bool on_shared = false;
 
     bool poll() override; // io_mode=inline
+    std::atomic_flag polling = ATOMIC_FLAG_INIT; // inline: one poller at a time
 
     ~rx_session_impl() override
     {
@@ -1262,7 +1263,11 @@ bool rx_round(rx_session_impl::worker* w)
 
 bool rx_session_impl::poll()
 {
-    return p->mode == io_mode::in_line and rx_round(workers.front().get());
+    if (p->mode != io_mode::in_line or polling.test_and_set(std::memory_order_acquire))
+        return false;
+    const bool any = rx_round(workers.front().get());
+    polling.clear(std::memory_order_release);
+    return any;
 }
 
 //! a poller's idle policy: spin, then nap. Without io_nap_us the nap is 20 us

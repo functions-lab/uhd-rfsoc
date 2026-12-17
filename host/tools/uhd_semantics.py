@@ -14,6 +14,7 @@ Checks (each prints PASS/FAIL; exit code = number of failures):
               ERROR_CODE_BROKEN_CHAIN
   chain       num_more + num_more + num_done issued together: exactly the sum,
               one contiguous counter, one SOB, EOB at the end
+  broken_idle the same, the application away for 50 ms before the next command
   chain_late  a continuation issued while the chain streams: seamless, or
               (if it came too late) BROKEN_CHAIN and a new burst -- either way
               consistent with the samples
@@ -153,6 +154,12 @@ class Run:
             md.strerror(), k, y.shape[1]))
 
     def t_broken(self):
+        self.broken('broken', 0.0)
+
+    def t_broken_idle(self):
+        self.broken('broken_idle', 0.05)
+
+    def broken(self, name, idle_s):
         self.rx()
         n = self.st.get_max_num_samps()
         self.cmd(T.StreamMode.num_more, n)
@@ -160,12 +167,13 @@ class Run:
         k2, md2 = self.recv(n, 0.5)
         ok = (k1 == n and md1.error_code == ERR.none and not md1.end_of_burst
               and md2.error_code == ERR.broken_chain and k2 == 0)
+        time.sleep(idle_s)                             # the chain streams on past its end
         self.cmd(T.StreamMode.num_done, 5000)
         y, mds = self.burst()
         ok = ok and y.shape[1] == 5000 and mds[0].start_of_burst and self.chans_ok(y)
         self.drain()
-        self.result('broken', ok, '%d samples (%s), then %s; next num_done %d samples' % (
-            k1, md1.strerror(), md2.strerror(), y.shape[1]))
+        self.result(name, ok, '%d samples (%s), then %s; next num_done %d samples (%s)' % (
+            k1, md1.strerror(), md2.strerror(), y.shape[1], mds[-1].strerror()))
 
     def t_chain(self):
         self.rx()
@@ -190,9 +198,9 @@ class Run:
         errs = [m.error_code for m in mds]
         if ERR.broken_chain in errs:
             # broken: the rest of the chain, the error, then a new burst
-            tail, _ = self.burst()
+            tail, tmds = self.burst()
             ok = tail.shape[1] == 5000 and self.chans_ok(tail)
-            how = 'broken chain, then a new burst of %d' % tail.shape[1]
+            how = 'broken chain, then a new burst of %d (%s)' % (tail.shape[1], tmds[-1].strerror())
         else:
             z = np.concatenate([first, y], axis=1)
             ok = z.shape[1] == 25000 and self.chans_ok(z) and mds[-1].end_of_burst
@@ -408,7 +416,7 @@ def main():
     ap.add_argument('--only', default='', help='comma list of checks')
     a = ap.parse_args()
     r = Run(a)
-    tests = ['late', 'broken', 'chain', 'chain_late', 'fifo', 'tune', 'lo', 'antenna', 'bandwidth',
+    tests = ['late', 'broken', 'broken_idle', 'chain', 'chain_late', 'fifo', 'tune', 'lo', 'antenna', 'bandwidth',
              'sensors', 'fragments', 'timed', 'pps']
     if r.N >= 2:
         tests += ['subdev', 'async', 'streamers']
