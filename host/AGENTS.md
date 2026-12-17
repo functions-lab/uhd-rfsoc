@@ -300,12 +300,18 @@ so a buffer is reused while it is still in L3 -- see both device args.
   all the slack, so do heavy processing in another thread. A longer ring does
   not buy more: `dpdk_rxd=4096` leaves L3 and RX fell to half the rate.
   Measured on a 6-core / 12-thread x86 host at 2 x 1250 MS/s sc16 duplex,
-  every loss counted from the FPGA and the RX gaps, cold start included: with
-  the two workers 8 / 8 (10 s) and 7 / 8 (60 s) runs clean at 2.1 CPUs of CPU
-  time, without them 5 / 9 at 60 s. The full-rate duplex layout above, at 6
-  CPUs of CPU time: 3 / 9 at 60 s with the same script, 3 / 4 with
-  `bench_strict.sh` (8 / 8 at 10 s); the difference is not explained, and the
-  PC was not idle, so compare the two with one script before relying on it. fc32 in the application needs the
+  every other program confined to one spare CPU for both layouts, losses
+  counted from the FPGA and the RX gaps after the first second: with the two
+  workers 11 / 11 (10 s), 8 / 8 (60 s) and 1 / 1 (10 min) runs clean at 3.0
+  CPUs of CPU time; the full-rate duplex layout above 6 / 7, 4 / 5 and 0 / 1
+  (1-2 underflows, 2 gaps) at 7.4-8.2. With other programs on the same CPUs
+  neither holds: a 4 ms preemption of a streaming thread loses data.
+  Known defect: at this rate a burst that follows the end of a `num_more`
+  chain can be lost whole. The board streams on for > 1 ms past the chain's
+  end, nothing reads the ring between two `recv()` calls, and the NIC drops
+  what follows (`imissed`); `tools/uhd_semantics.py` fails `broken` and
+  `chain_late`. `dpdk_rxd=1024` avoids it, but 1 of 3 60 s runs then had gaps
+  (0 of 3 at 512); `io_mode=split` is not affected. fc32 in the application needs the
   workers. One SMT core for both directions held up to 2 x 833 MS/s (10 s
   runs 3 / 3, 60 s 3 / 5). On that host `io_mode=shared`, `rx_workers=auto`
   and `io_nap_us` were not clean at this rate over 60 s.

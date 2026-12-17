@@ -170,7 +170,7 @@ def run(name, app, args, o, k):
         f.flush()
         p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=env)
         # CPU time over the middle of the stream
-        t_end, s0 = time.time() + 150, None
+        t_end, s0 = time.time() + max(150, o.dur + 90), None
         while p.poll() is None and time.time() < t_end:
             time.sleep(0.25)
             if s0 is None:
