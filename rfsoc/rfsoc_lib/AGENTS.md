@@ -12,8 +12,9 @@ only caller of the bring-up; `README.md` maps the modules).
 - **The bring-up is `RfdcTask.run()`, in this order:** clock chips
   (`set_external_clocks`: always, so a run depends on its own
   configuration), `relock_pl_mmcm` (a clock-family change leaves the MTS
-  MMCM unlocked), tile power-up (`MyRFdc.init`, PLL bypassed: the LMX2594
-  output IS fs), block configuration (`setup`), NCOs. MTS is the daemon's,
+  MMCM unlocked), tile power-up (`MyRFdc.init`; the LMX2594 output is the
+  shared reference of the tile PLLs, or fs itself on a build with the PLLs
+  bypassed: the ZCU111's, and Gen3 ones from before the shared clock), block configuration (`setup`), NCOs. MTS is the daemon's,
   after the task (`MyMTS`), because it must end locked.
 - **CWD = the library root** during `set_external_clocks` (the register
   files are `./rfsoc_lib/xrfclk/<board>/`); `xrfclk` needs `$BOARD`
@@ -30,6 +31,9 @@ only caller of the bring-up; `README.md` maps the modules).
   (interpolation back to the build's). The `after_clkwiz_reset` /
   `after_dac_reset` hooks exist so a retune can put its own values back
   inside the sync; keep them.
+- **A DAC tile reset stops the ADC tiles' clock** on a build whose ADC tiles
+  take it from a DAC tile (Protocol §8a): the daemon restarts them in
+  `after_dac_reset`, before the ADC side syncs.
 - `RFSOC_MTS_TARGET="<dac>,<adc>"` (environment) sets a fixed MTS target
   latency instead of -1 (align to the slowest tile); opt-in, not yet
   characterised. `RFDC_CONFIG['NCOEventSource'] = "SYSREF"` applies
@@ -46,8 +50,12 @@ only caller of the bring-up; `README.md` maps the modules).
   - `RFSoC4x2/`: both LMK04828 plans (plain and `_ext`), LMX2594 for fs
     5000, 4800, 4915.2 (and 2457.6 / 1638.4, which no build uses).
   - `ZCU208/`: the ZCU216's LMK04828 files (the same CLK104) and LMX2594
-    for fs 5000, 4800, 4915.2. No 8A34001 file of its own: `gt_refclk.py`
+    as the RFSoC 4x2. No 8A34001 file of its own: `gt_refclk.py`
     programs it from `ZCU216/gt_refclk_8a34001_156M25.txt`.
+  - These three also have the LMX2594 at the shared tile references: 500 (fs
+    2500, 5000), 600 (2400, 4800) and 491.52 (2457.6, 4915.2). The files at
+    fs serve builds with the tile PLLs bypassed, and the FPGA flow, which
+    picks a build's clock family from them: keep both.
   - `ZCU111/`: LMK04208 (not LMK04828) + LMX2594 for its two families (fs
     4000, 3932.16). No `_ext` file: `Board.external_ref` is False and the
     board runs on its own oscillator.

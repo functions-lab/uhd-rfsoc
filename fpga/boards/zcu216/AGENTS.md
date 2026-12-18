@@ -19,9 +19,14 @@ Design rules and board facts of the ZCU216 builds; the flow rules are in
   (`USE_DYN_RECONFIG`, checked), so every build is a template, built and
   timed at its factor and serving every Gen3 factor above it. Data_Width,
   the beat and fs stay the build's: another fs is another bitstream.
-- fs is set when the RFDC is created (`create_hier_cell_rfdc`): rewriting
-  Sampling_Rate afterwards detaches tiles 0, 2, 3 from tile 1's clock
-  distribution. Writing a converter mode drops Multi_Tile_Sync to false, so
+- Tile clock, shared by the ADCs and DACs: `dac1_clk` enters DAC tile 1 (229)
+  and is forwarded to every other tile (PG269 "PLL Reference Clock
+  Forwarding"; Clock_Source 5), whose PLLs make fs: 500 MHz at fs 2500, 600
+  at 2400, 491.52 at 2457.6 (`v49_refclk`). `adc1_clk` is not used. Not yet
+  run on this board.
+- fs and the tile reference are set when the RFDC is created
+  (`create_hier_cell_rfdc`): rewriting Sampling_Rate afterwards detaches the
+  other tiles from DAC tile 1's clock. Writing a converter mode drops Multi_Tile_Sync to false, so
   the geometry dict re-asserts it in the same `set_property`.
 - Channel c = ADC/DAC tile c/4, block c%4; N > 1 joins them with
   axis_combiner / axis_broadcaster (channel-major beat) and eth100g's

@@ -190,10 +190,11 @@ class MyRFdcConfig:
     def clock_src_for(ref_clk):
         """Pick the tile clock source the reference frequency implies.
 
-        The builds bypass the in-tile PLL and take the sample clock straight
-        from the LMX2594 (Refclk_Freq = fs, PLL_Enable false), so their
-        reference sits far above RefClockForPLLMax: CLK_SRC_EXT. A reference
-        inside the PLL's range is a PLL design: CLK_SRC_PLL.
+        A reference inside the PLL's range is a PLL build (the Gen3 builds:
+        one 491.52-600 MHz reference for every tile): CLK_SRC_PLL. A build
+        with the tile PLLs bypassed takes the sample clock straight from the
+        LMX2594 (Refclk_Freq = fs, PLL_Enable false), far above
+        RefClockForPLLMax: CLK_SRC_EXT.
         """
         if ref_clk > RFDC_CONFIG['RefClockForPLLMax']:
             return xrfdc.CLK_SRC_EXT

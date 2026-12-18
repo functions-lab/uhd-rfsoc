@@ -384,8 +384,9 @@ proc v49_eth100g_slaves {nch} {
 #   clock of the whole design; beat_w = N x 32 x S, the S_WIDTH / M_WIDTH of
 #   udp_streamer / udp_player.
 # Converters sample at fs = V49_FS (5000 MS/s by default: the dual RF-ADC's
-# maximum; DACs at the same fs), tile PLLs bypassed: every tile takes the fs
-# MHz LMX2594 output (rfsoc/rfsoc_lib/xrfclk/ZCU208/LMX2594_250.0_<fs>.txt;
+# maximum; DACs at the same fs), each made by its tile's
+# PLL from the shared reference (v49_refclk; rfsoc/rfsoc_lib/xrfclk/ZCU208/
+# LMX2594_250.0_{500,600}.0.txt;
 # fs 5000 and 4800 in this design).
 #
 #   N  F (template first)                     S  beat   fabric = fs/F/S      per-channel rate (fs 5000)
@@ -402,6 +403,18 @@ proc v49_eth100g_slaves {nch} {
 # rows below them sc12 / sc16). Every row is also a fixed build. Builds are
 # named zcu208_v49_<N>ch_qsfp_f<F>_fs<fs> (builds.txt lists them).
 # TICK_STEP 1 on every build: one tick is one 32-bit slot time.
+# The tile clock: ONE reference for every ADC and DAC tile. DAC tile 2 (230), the
+# entry tile, takes the LMX2594's v49_refclk MHz (dac2_clk) and forwards it to the
+# other seven tiles; each tile's PLL makes fs from it (PG269 "PLL Reference
+# Clock Forwarding (Gen 3/DFE)": a group with RF-ADC and RF-DAC tiles is
+# sourced by an RF-DAC tile). fs itself cannot be forwarded like this: with the
+# PLLs bypassed RF-ADC tiles 0 and 1 take no clock from an RF-DAC tile.
+# adc1_clk is not used. The reference is 500 MHz for fs 2500 / 5000 and 600
+# MHz for fs 2400 / 4800: an integer multiple to fs, and an integer-N LMX2594 plan.
+# Clock_Source: ADC tile t is t, DAC tile t is 4 + t.
+proc v49_refclk {} {
+  expr {abs(fmod([v49_fs], 500.0)) < 1e-6 ? 500.0 : 600.0}
+}
 proc v49_fs {} {
   expr {[info exists ::V49_FS] ? double($::V49_FS) : 5000.0}
 }
@@ -436,8 +449,8 @@ proc v49_geometry {nch {F ""}} {
 }
 
 # The values create_hier_cell_rfdc puts into the rfdc creation dict, so the
-# IP is created consistent with the build: sampling rate and reference (fs,
-# PLLs bypassed), per-slice factor and widths, and the derived fabric clock.
+# IP is created consistent with the build: sampling rate and reference (fs
+# and v49_refclk), per-slice factor and widths, and the derived fabric clock.
 # Outclk (the RFDC's unused clk_adc/clk_dac outputs) is fs/128. Both clocks are written
 # to 3 decimals rounded half UP, as the IP lists them (5000/128 = 39.0625 ->
 # 39.063; Tcl's format alone would round half to even, 39.062, which the IP
@@ -446,7 +459,7 @@ proc v49_rfdc_creation {nch F} {
   set g [v49_geometry $nch $F]
   set fs [dict get $g fs]
   return [dict merge $g [dict create fs_gsps [format %g [expr {$fs / 1000.0}]] \
-      fs_mhz [format %.3f $fs] fabric_s [format %.3f [expr {[dict get $g fabric] + 1e-9}]] \
+      refclk_s [format %.3f [v49_refclk]] fabric_s [format %.3f [expr {[dict get $g fabric] + 1e-9}]] \
       outclk_s [format %.3f [expr {$fs / 128.0 + 1e-9}]]]]
 }
 
@@ -586,7 +599,7 @@ proc v49_channel_slices {} {
 
 # Errors on any mismatch between the compiled block design and v49_geometry:
 # factor and Data_Width on EVERY enabled ADC and DAC slice, the channel slices
-# enabled, MTS / sampling rate / bypassed-PLL reference / Fabric_Freq on every
+# enabled, MTS / sampling rate / tile-PLL reference / Fabric_Freq on every
 # enabled tile, the clock the BD propagates from MTS_clk_wiz, the stream glue
 # (joiner widths and its four (two) ADC inputs, the DAC fan-out and remap),
 # the eth100g widths / TICK_STEP / TX buffer / pass-through tie-offs, the
@@ -614,7 +627,9 @@ proc verify_rate_variant {F {nch 1}} {
       set sr [get_property CONFIG.${k}${t}_Sampling_Rate $rfdc]
       if {abs($sr - $fs / 1000.0) > 1e-6} { error "v49: ${k}${t}_Sampling_Rate is $sr GS/s, expected [expr {$fs / 1000.0}]" }
       set rc [get_property CONFIG.${k}${t}_Refclk_Freq $rfdc]
-      if {[get_property CONFIG.${k}${t}_PLL_Enable $rfdc] ne "true" && abs($rc - $fs) > 1e-3} { error "v49: ${k}${t}_Refclk_Freq is $rc MHz with the tile PLL bypassed, expected fs $fs" }
+      if {[get_property CONFIG.${k}${t}_PLL_Enable $rfdc] ne "true"} { error "v49: the ${k}${t} tile PLL is bypassed (it makes fs from the shared reference)" }
+      if {abs($rc - [v49_refclk]) > 1e-3} { error "v49: ${k}${t}_Refclk_Freq is $rc MHz, expected [v49_refclk]" }
+      if {[get_property CONFIG.${k}${t}_Clock_Source $rfdc] != 6} { error "v49: ${k}${t}_Clock_Source is [get_property CONFIG.${k}${t}_Clock_Source $rfdc], expected 6 (DAC tile 2)" }
       set v [get_property CONFIG.${k}${t}_Fabric_Freq $rfdc]
       if {abs($v - $fabric) > 0.01} { error "v49: ${k}${t}_Fabric_Freq is $v MHz, expected $fabric" }
     }
@@ -627,19 +642,15 @@ proc verify_rate_variant {F {nch 1}} {
     }
   }
   # every converter of the part on every build (the 16 ADC slices, the 8 DAC
-  # slices), every tile, and the CLK104's two tile clocks distributed from
-  # the tiles they enter (ADC tile 1 = 225, DAC tile 2 = 230)
+  # slices), every tile, and the tile clock forwarded from
+  # the tile it enters (DAC tile 2 = 230)
   if {$nslice != 24} { error "v49: $nslice ADC + DAC slices enabled, expected 16 + 8" }
-  foreach {k src dist} {ADC 1 1 DAC 6 2} {
+  foreach k {ADC DAC} {
     for {set t 0} {$t < 4} {incr t} {
       if {[get_property CONFIG.${k}${t}_Enable $rfdc] != 1} { error "v49: ${k} tile $t is disabled" }
-      if {$t == $dist} {
-        if {[get_property CONFIG.${k}${t}_Clock_Dist $rfdc] != 1} { error "v49: ${k}${t}_Clock_Dist is not 1 (the tile clock enters ${k} tile $dist)" }
-      } elseif {[get_property CONFIG.${k}${t}_Clock_Source $rfdc] != $src} {
-        error "v49: ${k}${t}_Clock_Source is [get_property CONFIG.${k}${t}_Clock_Source $rfdc], expected $src (${k} tile $dist)"
-      }
     }
   }
+  if {[get_property CONFIG.DAC2_Clock_Dist $rfdc] != 1} { error "v49: DAC2_Clock_Dist is not 1 (the tile clock enters DAC tile 2)" }
   set hz [get_property CONFIG.FREQ_HZ [get_bd_pins MTS_block/MTS_clk_wiz/clk_out1]]
   set clk [expr {$hz / 1e6}]
   if {abs($clk - $fabric) > 0.01} { error "v49: MTS_clk_wiz clk_out1 is $clk MHz, expected $fabric" }
@@ -999,11 +1010,8 @@ proc create_hier_cell_MTS_block { parentCell nameHier } {
 # S_DAC_AXIS: N = 1 straight to channel 0's DAC; N > 1 split by the
 # axis_broadcaster (M<c>_AXIS = channel c, bits [c*W +: W]). Both through an
 # axis_register_slice.
-# Tile clocks (the CLK104's two LMX2594 outputs, fpga/boards/zcu208/AGENTS.md):
-# adc1_clk enters ADC tile 1 (225) and dac2_clk DAC tile 2 (230); each is
-# distributed from there to the other three tiles of its kind
-# (<k><t>_Clock_Dist on the entry tile, <k><t>_Clock_Source = it on the
-# others; ADC tile t is source t, DAC tile t source 4 + t).
+# Tile clock (v49_refclk): dac2_clk enters DAC tile 2 (230) and is forwarded to
+# every other tile (DAC2_Clock_Dist 1, Clock_Source 6 on the others).
 proc create_hier_cell_rfdc { parentCell nameHier nch } {
   set oldCurInst [current_bd_instance .]
   current_bd_instance [get_bd_cells $parentCell]
@@ -1013,7 +1021,6 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
   # Create interface pins
   create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:axis_rtl:1.0 M_ADC_AXIS
   create_bd_intf_pin -mode Slave -vlnv xilinx.com:interface:axis_rtl:1.0 S_DAC_AXIS
-  create_bd_intf_pin -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 adc1_clk
   create_bd_intf_pin -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 dac2_clk
   create_bd_intf_pin -mode Slave -vlnv xilinx.com:interface:aximm_rtl:1.0 s_axi
   create_bd_intf_pin -mode Slave -vlnv xilinx.com:display_usp_rf_data_converter:diff_pins_rtl:1.0 sysref_in
@@ -1073,17 +1080,17 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
 
   # Create instance: usp_rf_data_converter, and set properties
   # The rfdc is created at the build's geometry (v49_rfdc_creation): fs =
-  # V49_FS on every tile with the tile PLLs bypassed (Refclk = fs), factor
+  # V49_FS on every tile from its tile PLL (Refclk = v49_refclk), factor
   # V49_FACTOR and the Data_Width of S samples/clock on every slice, and the
   # Fabric/Outclk values they imply. The per-slice settings are the RFSoC
   # 4x2's (the same ZU48DR): I/Q data, fine mixer, ADC calibration mode 2,
   # DAC inverse sinc on.
   set usp_rf_data_converter [ create_bd_cell -type ip -vlnv [v49_vlnv xilinx.com:ip:usp_rf_data_converter:2.5] usp_rf_data_converter ]
   set cfg {}
-  foreach {k entry src} {ADC 1 1 DAC 2 6} {
+  foreach {k entry} {ADC -1 DAC 2} {
     for {set t 0} {$t < 4} {incr t} {
-      lappend cfg CONFIG.${k}${t}_Enable 1 CONFIG.${k}${t}_PLL_Enable false \
-          CONFIG.${k}${t}_Refclk_Freq [dict get $v49c fs_mhz] \
+      lappend cfg CONFIG.${k}${t}_Enable 1 CONFIG.${k}${t}_PLL_Enable true \
+          CONFIG.${k}${t}_Refclk_Freq [dict get $v49c refclk_s] \
           CONFIG.${k}${t}_Sampling_Rate [dict get $v49c fs_gsps] \
           CONFIG.${k}${t}_Fabric_Freq [dict get $v49c fabric_s] \
           CONFIG.${k}${t}_Outclk_Freq [dict get $v49c outclk_s] \
@@ -1091,7 +1098,7 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
       if {$t == $entry} {
         lappend cfg CONFIG.${k}${t}_Clock_Dist 1
       } else {
-        lappend cfg CONFIG.${k}${t}_Clock_Dist 0 CONFIG.${k}${t}_Clock_Source $src
+        lappend cfg CONFIG.${k}${t}_Clock_Dist 0 CONFIG.${k}${t}_Clock_Source 6
       }
     }
   }
@@ -1116,7 +1123,6 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
   set_property -dict $cfg $usp_rf_data_converter
 
   # Create interface connections
-  connect_bd_intf_net -intf_net adc1_clk_1 [get_bd_intf_pins adc1_clk] [get_bd_intf_pins usp_rf_data_converter/adc1_clk]
   connect_bd_intf_net -intf_net dac2_clk_1 [get_bd_intf_pins dac2_clk] [get_bd_intf_pins usp_rf_data_converter/dac2_clk]
   connect_bd_intf_net -intf_net s_axi_1 [get_bd_intf_pins s_axi] [get_bd_intf_pins usp_rf_data_converter/s_axi]
   connect_bd_intf_net -intf_net sysref_in_1 [get_bd_intf_pins sysref_in] [get_bd_intf_pins usp_rf_data_converter/sysref_in]
@@ -1210,7 +1216,6 @@ proc create_root_design { parentCell nch } {
    CONFIG.FREQ_HZ {10000000} \
    ] $PL_SYSREF
 
-  create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 adc1_clk
   create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 dac2_clk
 
   set sysref_in [ create_bd_intf_port -mode Slave -vlnv xilinx.com:display_usp_rf_data_converter:diff_pins_rtl:1.0 -portmaps { \
@@ -1327,7 +1332,6 @@ proc create_root_design { parentCell nch } {
   # Create interface connections
   connect_bd_intf_net -intf_net PL_CLK_1 [get_bd_intf_ports PL_CLK] [get_bd_intf_pins MTS_block/PL_CLK]
   connect_bd_intf_net -intf_net PL_SYSREF_1 [get_bd_intf_ports PL_SYSREF] [get_bd_intf_pins MTS_block/PL_SYSREF]
-  connect_bd_intf_net -intf_net adc1_clk_0_1 [get_bd_intf_ports adc1_clk] [get_bd_intf_pins rfdc/adc1_clk]
   connect_bd_intf_net -intf_net dac2_clk_0_1 [get_bd_intf_ports dac2_clk] [get_bd_intf_pins rfdc/dac2_clk]
   connect_bd_intf_net -intf_net sysref_in_0_1 [get_bd_intf_ports sysref_in] [get_bd_intf_pins rfdc/sysref_in]
   connect_bd_intf_net -intf_net zynq_ultra_ps_e_M_AXI_HPM0_LPD [get_bd_intf_pins axi_interconnect_pl/S00_AXI] [get_bd_intf_pins zynq_ultra_ps_e/M_AXI_HPM0_LPD]

@@ -7,9 +7,9 @@
 # LMK04828 feeds the LMX2594 245.76 MHz and the PL 122.88 MHz (PL_CLK, the
 # MTS_clk_wiz input) with a 7.68 MHz SYSREF
 # (rfsoc/rfsoc_lib/xrfclk/ZCU216/LMK04828_10.0_245.76_122.88_7.68.txt), and
-# the LMX2594 clocks the tiles at fs = 2457.6 MS/s
-# (LMX2594_245.76_2457.6.txt). The daemon picks both register files from the
-# build (its fs and its MTS_clk_wiz input frequency).
+# the LMX2594 gives the tiles their 491.52 MHz reference (v49_refclk;
+# LMX2594_245.76_491.52.txt) for fs = 2457.6 MS/s. The daemon picks both register files from the
+# build (its Refclk_Freq and its MTS_clk_wiz input frequency).
 #
 # Self-contained: this file and zcu216_uhd_v49_245m76.xdc in the same
 # directory are the whole design. Sourced into a Vivado 2021.1 project for the ZCU216
@@ -391,7 +391,7 @@ proc v49_eth100g_slaves {nch} {
 # 614.4 / 307.2 / 153.6 MS/s at 4 / 8 / 16 (2.46 GS/s, 79 Gb/s). Every row is
 # also a fixed build. v49_build.tcl names a build
 # zcu216_v49_<N>ch_qsfp_f<F>_fs<fs> with the decimal point of fs as p
-# (_fs2457p6) and needs LMX2594_245.76_<fs>.txt on the board.
+# (_fs2457p6) and runs from LMX2594_245.76_491.52.txt (v49_refclk).
 #
 # TICK_STEP 1 on every build: one tick is one 32-bit slot time, tick_rate =
 # N x per-channel rate (udp_streamer aligns times to whole beats with a mask,
@@ -400,6 +400,18 @@ proc v49_eth100g_slaves {nch} {
 # The converter sample rate fs (MS/s, ADC = DAC, every tile): V49_FS, set by
 # fpga/flow/build.tcl, 2457.6 by default. Each design Tcl writes it into its
 # rfdc creation dict.
+# The tile clock: ONE reference for every ADC and DAC tile. DAC tile 1 (229), the
+# entry tile, takes the LMX2594's v49_refclk MHz (dac1_clk) and forwards it to the
+# other seven tiles; each tile's PLL makes fs from it (PG269 "PLL Reference
+# Clock Forwarding (Gen 3/DFE)": a group with RF-ADC and RF-DAC tiles is
+# sourced by an RF-DAC tile). fs itself cannot be forwarded like this: with the
+# PLLs bypassed RF-ADC tiles 0 and 1 take no clock from an RF-DAC tile.
+# adc1_clk is not used. The reference is 491.52 MHz for fs 2457.6 / 4915.2:
+# an integer multiple to fs, and an integer-N LMX2594 plan.
+# Clock_Source: ADC tile t is t, DAC tile t is 4 + t.
+proc v49_refclk {} {
+  return 491.52
+}
 proc v49_fs {} {
   expr {[info exists ::V49_FS] ? double($::V49_FS) : 2457.6}
 }
@@ -481,10 +493,10 @@ proc v49_clk_exact {fout} {
 # Data_Width on EVERY ADC and DAC tile and slice (the factor is a block-design
 # parameter, never a run-time one), TICK_STEP of the eth100g cores and, for
 # N > 1, the combiner / broadcaster widths. The sample rate fs itself is set
-# when the RFDC is created (create_hier_cell_rfdc): the RFDC distributes the
-# sample clock from tile 1 (<k>1_Clock_Dist = 1, the only tile with a clock
-# pin), and rewriting Sampling_Rate / Refclk_Freq afterwards detaches tiles 0,
-# 2 and 3 from it (BD 41-758, clock pins with no source).
+# when the RFDC is created (create_hier_cell_rfdc): the RFDC forwards the tile
+# reference from DAC tile 1 (DAC1_Clock_Dist = 1), and rewriting Sampling_Rate /
+# Refclk_Freq afterwards detaches the other tiles from it (BD 41-758, clock
+# pins with no source).
 proc v49_apply_geometry {nch F} {
   set g [v49_geometry $nch $F]
   dict with g {}
@@ -589,7 +601,9 @@ proc verify_rate_variant {F {nch 1}} {
       set sr [get_property CONFIG.${k}${t}_Sampling_Rate $rfdc]
       if {abs($sr - $fs / 1000.0) > 1e-6} { error "v49: ${k}${t}_Sampling_Rate is $sr GS/s, expected [expr {$fs / 1000.0}]" }
       set rc [get_property CONFIG.${k}${t}_Refclk_Freq $rfdc]
-      if {[get_property CONFIG.${k}${t}_PLL_Enable $rfdc] ne "true" && abs($rc - $fs) > 1e-3} { error "v49: ${k}${t}_Refclk_Freq is $rc MHz with the tile PLL bypassed, expected fs $fs" }
+      if {[get_property CONFIG.${k}${t}_PLL_Enable $rfdc] ne "true"} { error "v49: the ${k}${t} tile PLL is bypassed (it makes fs from the shared reference)" }
+      if {abs($rc - [v49_refclk]) > 1e-3} { error "v49: ${k}${t}_Refclk_Freq is $rc MHz, expected [v49_refclk]" }
+      if {[get_property CONFIG.${k}${t}_Clock_Source $rfdc] != 5} { error "v49: ${k}${t}_Clock_Source is [get_property CONFIG.${k}${t}_Clock_Source $rfdc], expected 5 (DAC tile 1)" }
       set v [get_property CONFIG.${k}${t}_Fabric_Freq $rfdc]
       if {abs($v - $fabric) > 0.01} { error "v49: ${k}${t}_Fabric_Freq is $v MHz, expected $fabric" }
       set rel [expr {$sr * 1000.0 / $F / ($dw / 2)}]
@@ -984,7 +998,6 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
   # Create interface pins
   create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:axis_rtl:1.0 M_ADC_AXIS
   create_bd_intf_pin -mode Slave -vlnv xilinx.com:interface:axis_rtl:1.0 S_DAC_AXIS
-  create_bd_intf_pin -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 adc1_clk
   create_bd_intf_pin -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 dac1_clk
   create_bd_intf_pin -mode Slave -vlnv xilinx.com:interface:aximm_rtl:1.0 s_axi
   create_bd_intf_pin -mode Slave -vlnv xilinx.com:display_usp_rf_data_converter:diff_pins_rtl:1.0 sysref_in
@@ -1008,54 +1021,54 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
   create_bd_cell -type ip -vlnv [v49_vlnv xilinx.com:ip:axis_register_slice:1.1] axis_register_slice_1
 
   # Create instance: usp_rf_data_converter, and set properties
-  # Every tile at fs = V49_FS (default 2457.6 MS/s) with its PLL bypassed:
-  # Sampling_Rate and Refclk_Freq = fs (the LMX2594 output). fs must be right
+  # Every tile at fs = V49_FS (default 2457.6 MS/s), made by its PLL from the
+  # shared reference (Refclk_Freq = v49_refclk). Both must be right
   # here, at creation (v49_apply_geometry). The creation geometry -- factor 2,
   # Data_Width 8, Fabric/Outclk fs/8 -- is a starting point:
   # v49_apply_geometry writes the build's factor and Data_Width.
   set fs [v49_fs]
   set fs_gsps [format %g [expr {$fs / 1000.0}]]
-  set fs_mhz [format %.3f $fs]
+  set refclk [format %.3f [v49_refclk]]
   # the creation clocks below were generated at fs 2400 and scale with fs
   set fs_k [expr {$fs / 2400.0}]
   set usp_rf_data_converter [ create_bd_cell -type ip -vlnv [v49_vlnv xilinx.com:ip:usp_rf_data_converter:2.5] usp_rf_data_converter ]
   set_property -dict [ list \
    CONFIG.ADC0_Clock_Dist {0} \
-   CONFIG.ADC0_Clock_Source {1} \
+   CONFIG.ADC0_Clock_Source {5} \
    CONFIG.ADC0_Enable {1} \
    CONFIG.ADC0_Fabric_Freq [format %.3f [expr {300 * $fs_k}]] \
    CONFIG.ADC0_Multi_Tile_Sync {true} \
    CONFIG.ADC0_Outclk_Freq [format %.3f [expr {300 * $fs_k}]] \
-   CONFIG.ADC0_PLL_Enable {false} \
-   CONFIG.ADC0_Refclk_Freq $fs_mhz \
+   CONFIG.ADC0_PLL_Enable {true} \
+   CONFIG.ADC0_Refclk_Freq $refclk \
    CONFIG.ADC0_Sampling_Rate $fs_gsps \
-   CONFIG.ADC1_Clock_Dist {1} \
-   CONFIG.ADC1_Clock_Source {1} \
+   CONFIG.ADC1_Clock_Dist {0} \
+   CONFIG.ADC1_Clock_Source {5} \
    CONFIG.ADC1_Enable {1} \
    CONFIG.ADC1_Fabric_Freq [format %.3f [expr {300 * $fs_k}]] \
    CONFIG.ADC1_Multi_Tile_Sync {true} \
    CONFIG.ADC1_Outclk_Freq [format %.3f [expr {300 * $fs_k}]] \
-   CONFIG.ADC1_PLL_Enable {false} \
+   CONFIG.ADC1_PLL_Enable {true} \
    CONFIG.ADC1_Refclk_Div {1} \
-   CONFIG.ADC1_Refclk_Freq $fs_mhz \
+   CONFIG.ADC1_Refclk_Freq $refclk \
    CONFIG.ADC1_Sampling_Rate $fs_gsps \
    CONFIG.ADC2_Clock_Dist {0} \
-   CONFIG.ADC2_Clock_Source {1} \
+   CONFIG.ADC2_Clock_Source {5} \
    CONFIG.ADC2_Enable {1} \
    CONFIG.ADC2_Fabric_Freq [format %.3f [expr {300 * $fs_k}]] \
    CONFIG.ADC2_Multi_Tile_Sync {true} \
    CONFIG.ADC2_Outclk_Freq [format %.3f [expr {300 * $fs_k}]] \
-   CONFIG.ADC2_PLL_Enable {false} \
+   CONFIG.ADC2_PLL_Enable {true} \
    CONFIG.ADC2_Refclk_Div {1} \
-   CONFIG.ADC2_Refclk_Freq $fs_mhz \
+   CONFIG.ADC2_Refclk_Freq $refclk \
    CONFIG.ADC2_Sampling_Rate $fs_gsps \
-   CONFIG.ADC3_Clock_Source {1} \
+   CONFIG.ADC3_Clock_Source {5} \
    CONFIG.ADC3_Enable {1} \
    CONFIG.ADC3_Fabric_Freq [format %.3f [expr {300 * $fs_k}]] \
    CONFIG.ADC3_Multi_Tile_Sync {true} \
    CONFIG.ADC3_Outclk_Freq [format %.3f [expr {300 * $fs_k}]] \
-   CONFIG.ADC3_PLL_Enable {false} \
-   CONFIG.ADC3_Refclk_Freq $fs_mhz \
+   CONFIG.ADC3_PLL_Enable {true} \
+   CONFIG.ADC3_Refclk_Freq $refclk \
    CONFIG.ADC3_Sampling_Rate $fs_gsps \
    CONFIG.ADC_CalOpt_Mode00 {2} \
    CONFIG.ADC_CalOpt_Mode01 {2} \
@@ -1219,8 +1232,8 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
    CONFIG.DAC0_Fabric_Freq [format %.3f [expr {300 * $fs_k}]] \
    CONFIG.DAC0_Multi_Tile_Sync {true} \
    CONFIG.DAC0_Outclk_Freq [format %.3f [expr {300 * $fs_k}]] \
-   CONFIG.DAC0_PLL_Enable {false} \
-   CONFIG.DAC0_Refclk_Freq $fs_mhz \
+   CONFIG.DAC0_PLL_Enable {true} \
+   CONFIG.DAC0_Refclk_Freq $refclk \
    CONFIG.DAC0_Sampling_Rate $fs_gsps \
    CONFIG.DAC1_Clock_Dist {1} \
    CONFIG.DAC1_Clock_Source {5} \
@@ -1229,9 +1242,9 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
    CONFIG.DAC1_Link_Coupling {0} \
    CONFIG.DAC1_Multi_Tile_Sync {true} \
    CONFIG.DAC1_Outclk_Freq [format %.3f [expr {300 * $fs_k}]] \
-   CONFIG.DAC1_PLL_Enable {false} \
+   CONFIG.DAC1_PLL_Enable {true} \
    CONFIG.DAC1_Refclk_Div {1} \
-   CONFIG.DAC1_Refclk_Freq $fs_mhz \
+   CONFIG.DAC1_Refclk_Freq $refclk \
    CONFIG.DAC1_Sampling_Rate $fs_gsps \
    CONFIG.DAC1_VOP {20.0} \
    CONFIG.DAC2_Clock_Dist {0} \
@@ -1240,8 +1253,8 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
    CONFIG.DAC2_Fabric_Freq [format %.3f [expr {300 * $fs_k}]] \
    CONFIG.DAC2_Multi_Tile_Sync {true} \
    CONFIG.DAC2_Outclk_Freq [format %.3f [expr {300 * $fs_k}]] \
-   CONFIG.DAC2_PLL_Enable {false} \
-   CONFIG.DAC2_Refclk_Freq $fs_mhz \
+   CONFIG.DAC2_PLL_Enable {true} \
+   CONFIG.DAC2_Refclk_Freq $refclk \
    CONFIG.DAC2_Sampling_Rate $fs_gsps \
    CONFIG.DAC2_VOP {20.0} \
    CONFIG.DAC3_Clock_Source {5} \
@@ -1249,8 +1262,8 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
    CONFIG.DAC3_Fabric_Freq [format %.3f [expr {300 * $fs_k}]] \
    CONFIG.DAC3_Multi_Tile_Sync {true} \
    CONFIG.DAC3_Outclk_Freq [format %.3f [expr {300 * $fs_k}]] \
-   CONFIG.DAC3_PLL_Enable {false} \
-   CONFIG.DAC3_Refclk_Freq $fs_mhz \
+   CONFIG.DAC3_PLL_Enable {true} \
+   CONFIG.DAC3_Refclk_Freq $refclk \
    CONFIG.DAC3_Sampling_Rate $fs_gsps \
    CONFIG.DAC_Coarse_Mixer_Freq00 {3} \
    CONFIG.DAC_Coarse_Mixer_Freq01 {3} \
@@ -1416,7 +1429,6 @@ proc create_hier_cell_rfdc { parentCell nameHier nch } {
   connect_bd_intf_net -intf_net axis_register_slice_0_M_AXIS [get_bd_intf_pins M_ADC_AXIS] [get_bd_intf_pins axis_register_slice_0/M_AXIS]
 
   # Create interface connections
-  connect_bd_intf_net -intf_net adc1_clk_1 [get_bd_intf_pins adc1_clk] [get_bd_intf_pins usp_rf_data_converter/adc1_clk]
   connect_bd_intf_net -intf_net dac1_clk_1 [get_bd_intf_pins dac1_clk] [get_bd_intf_pins usp_rf_data_converter/dac1_clk]
   connect_bd_intf_net -intf_net axi_interconnect_pl_M00_AXI [get_bd_intf_pins s_axi] [get_bd_intf_pins usp_rf_data_converter/s_axi]
   connect_bd_intf_net -intf_net sysref_in_0_1 [get_bd_intf_pins sysref_in] [get_bd_intf_pins usp_rf_data_converter/sysref_in]
@@ -1469,11 +1481,6 @@ proc create_root_design { parentCell nch } {
   set_property -dict [ list \
    CONFIG.FREQ_HZ {7680000} \
    ] $PL_SYSREF
-
-  set adc1_clk [ create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 adc1_clk ]
-  set_property -dict [ list \
-   CONFIG.FREQ_HZ {409600000.0} \
-   ] $adc1_clk
 
   set dac1_clk [ create_bd_intf_port -mode Slave -vlnv xilinx.com:interface:diff_clock_rtl:1.0 dac1_clk ]
   set_property -dict [ list \
@@ -3115,7 +3122,6 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   # Create interface connections
   connect_bd_intf_net -intf_net PL_CLK_1 [get_bd_intf_ports PL_CLK] [get_bd_intf_pins MTS_block/PL_CLK]
   connect_bd_intf_net -intf_net PL_SYSREF_1 [get_bd_intf_ports PL_SYSREF] [get_bd_intf_pins MTS_block/PL_SYSREF]
-  connect_bd_intf_net -intf_net adc1_clk_1 [get_bd_intf_ports adc1_clk] [get_bd_intf_pins rfdc/adc1_clk]
   connect_bd_intf_net -intf_net dac1_clk_1 [get_bd_intf_ports dac1_clk] [get_bd_intf_pins rfdc/dac1_clk]
   connect_bd_intf_net -intf_net axi_gpio_0_GPIO [get_bd_intf_ports led_g_8bits] [get_bd_intf_pins axi_gpio_led/GPIO]
   connect_bd_intf_net -intf_net axi_gpio_0_GPIO2 [get_bd_intf_ports led_r_8bits] [get_bd_intf_pins axi_gpio_led/GPIO2]

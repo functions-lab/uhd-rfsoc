@@ -4,7 +4,7 @@ RFDC_CONFIG is the module-global configuration on every board (the daemon
 copies the other board's clock limits into it, then its NEW_CONFIG: the
 geometry compiled into the loaded bitstream). The keys:
 
-    RefClockForPLL          MHz the LMX2594 makes for the tiles (= fs, PLLs bypassed)
+    RefClockForPLL          MHz the LMX2594 makes for the tiles (the tile PLLs' reference; fs with them bypassed)
     MTSPLClockFreq          MHz the LMK04828 gives the MTS clocking wizard (300 or 122.88)
     DACSampleRate, ADCSampleRate        MS/s
     DACInterpolationRate, ADCInterpolationRate   the factor (the ADC's is its DECIMATION)

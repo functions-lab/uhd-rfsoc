@@ -64,7 +64,10 @@ in the log):
    programmed is logged: `[c] clocks: LMK... + LMX...`.
 3. MTS on every DAC and ADC tile (`_mts_lock`: `MyMTS.init()` up to
    `MTS_ATTEMPTS` = 10 times; an attempt can fail its DAC alignment and the
-   next locks). Must end locked or the daemon refuses to serve. The
+   next locks). When the ADC tiles take their clock from a DAC tile
+   (`Geometry.adc_clk_from_dac`), the DAC tile reset inside MTS stops it:
+   `_restart_adc_tiles` brings them back before they sync.
+   Must end locked or the daemon refuses to serve. The
    compiled fabric word counts are read first and held across retunes.
 4. NCOs of every streamed channel, then one phase reset per direction
    (§3d). The readback is printed: factor of EVERY enabled block against
