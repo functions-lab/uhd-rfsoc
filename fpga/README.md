@@ -149,10 +149,8 @@ Steps:
    ZCU216's).
 3. `boards/<board>/builds.txt`: the templates, and any fixed-factor builds.
 4. `rfsoc/rfsoc_lib/xrfclk/<board_xrfclk>/`: the LMK / LMX2594 register
-   files: the LMX2594 at each fs (the flow picks the clock family from it)
-   and, on a Gen3 part, at each shared tile reference (`v49_refclk` in the
-   design; Protocol §8a), which is what the board runs on. `_ext` LMK files
-   for an external reference, if the board has one.
+   files for each fs (`_ext` LMK files for an external reference, if the
+   board has one). The flow picks the clock family from them.
 5. Check with `make BOARD=<board> bitstream N=1 STEP=bd`, then build.
 6. The software side: a `Board` entry in `rfsoc/server/boards.py` (channel
    map, MTS tiles and reference tiles, run-time factors, GT refclk, external

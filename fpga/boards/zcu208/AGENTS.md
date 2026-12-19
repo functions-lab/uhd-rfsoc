@@ -35,13 +35,11 @@ board**: every fact below comes from a primary source, none from a board.
   port on first bring-up.
 - Tile clocks: the CLK104's two LMX2594s reach the board's `ADC_CLK_225` and
   `DAC_CLK_230` SMAs only (UG1410; PYNQ and AMD use those two). The design
-  takes `dac2_clk` alone and forwards it from DAC tile 2 to every ADC and DAC
-  tile (PG269 "PLL Reference Clock Forwarding"; `DAC2_Clock_Dist`,
-  Clock_Source 6), whose PLLs make fs: 500 MHz at fs 5000, 600 at 4800,
-  491.52 at 4915.2 (`v49_refclk`, as on the RFSoC 4x2). `adc1_clk` is not
-  used. DAC clock pins exist only on tiles 228 and 230.
-- MTS: all four ADC and DAC tiles; reference tiles: ADC tile 1, DAC
-  tile 2 (`Board` `mts_adc_ref_tile`
+  takes `adc1_clk` and `dac2_clk` and distributes each from its tile
+  (`ADC1_Clock_Dist`, `DAC2_Clock_Dist`; Clock_Source 1 / 6 on the others).
+  DAC clock pins exist only on tiles 228 and 230.
+- MTS: all four ADC and DAC tiles; reference tile = the tile that
+  distributes the clock: ADC tile 1, DAC tile 2 (`Board` `mts_adc_ref_tile`
   / `mts_ref_tile`). AMD's own ZCU208 MTS driver uses 2 / 2 with a design
   that does not enable ADC tile 2, so it is no precedent for the ADC; the
   choice here is unconfirmed on a board.
@@ -54,8 +52,8 @@ board**: every fact below comes from a primary source, none from a board.
 - Clock register files (`rfsoc/rfsoc_lib/xrfclk/ZCU208/`): the CLK104 is the
   ZCU216's, so the LMK04828 files are the ZCU216's unchanged (PYNQ's ZCU208
   LMK04828_245.76 file is byte-identical to ZCU216-PYNQ's and to ours apart
-  from eight zero writes). The LMX2594 files are the RFSoC 4x2's (the same
-  250 / 245.76 MHz references, tile references and VCO plans):
+  from eight zero writes). The LMX2594 files are the RFSoC 4x2's for fs 5000,
+  4800 and 4915.2 (the same 250 / 245.76 MHz references and VCO plans):
   they drive RFoutA AND RFoutB, so either CLK104 output cabling works (the
   ZCU216's own files drive RFoutB only; PYNQ's ZCU208 files RFoutA only).
 - 100 GbE: no QSFP; the 2x2 zSFP28 cage on GTY X0Y4 X0Y5 (quad 128) X0Y8

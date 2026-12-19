@@ -3,8 +3,8 @@
 Design rules and board facts of the RFSoC 4x2 builds; the flow rules are in
 `../../AGENTS.md`. What differs from the ZCU216 (`../zcu216/AGENTS.md`):
 
-- Designs: `block_designs/rfsoc4x2_uhd_v49/` (250 MHz family, fs 5000 and
-  4800) and
+- Designs: `block_designs/rfsoc4x2_uhd_v49/` (250 MHz family, fs 5000 and 4800:
+  `rfsoc/rfsoc_lib/xrfclk/RFSoC4x2/LMX2594_250.0_{5000,4800}.0.txt`) and
   `block_designs/rfsoc4x2_uhd_v49_245m76/` (245.76 MHz family, fs 4915.2,
   PL_CLK 122.88 MHz, SYSREF 7.68 MHz; Protocol §8a). Non-Xilinx IP:
   `fpga/ip/repo/uhd_ip` and the two I/Q joiners in `fpga/ip/repo`
@@ -41,12 +41,6 @@ Design rules and board facts of the RFSoC 4x2 builds; the flow rules are in
   LPMode (AN22) low, ModSelL (AK22) low, held by the generated RTL top
   (`board_top_ties`). Pins: Real Digital's RFSoC4x2-BSP constraints and
   PYNQ's RFSoC4x2 base overlay.
-- Tile clock, shared by the ADCs and DACs: `dac2_clk` enters DAC tile 2 (230)
-  and is forwarded to every other tile (PG269 "PLL Reference Clock
-  Forwarding"; Clock_Source 6), whose PLLs make fs: 500 MHz at fs 5000, 600
-  at 4800, 491.52 at 4915.2 (`v49_refclk`). `adc2_clk` is not used. Run on a
-  board: 2ch, fs 5000. Against a separate bypassed-PLL clock per converter
-  kind it measured 24-27 fs of jitter (26-38 before) and 1-2 dB more SINAD.
 - MTS: PL_CLK (AN11/AP11) and PL_SYSREF (AP18/AR18) from the LMK04828; DAC
   and ADC tiles 0 and 2 only (MyMTS tile mask 0b0101, reference tile 2).
 - Implementation strategy per build: `builds.txt` (routing-dominated paths
