@@ -246,12 +246,12 @@ A 4-channel GNU Radio flowgraph with uhd-rfsoc, each DAC cabled to its ADC: 625 
 
 ```sh
 # ZCU216: 4T4R at 625 MS/s per channel
-host/gnuradio/run_tones.sh 4
+host/gnuradio/run.sh tones 4
 ```
 
 ```sh
 # RFSoC 4x2: 1T1R at 2500 MS/s
-host/gnuradio/run_tones.sh 1 -r 2.5e9
+host/gnuradio/run.sh tones 1 -r 2.5e9
 ```
 
 | GNU Radio flowgraph | Spectrum of RX 0-3 | RX 0-3 with TX shifted 90° apart |
@@ -262,7 +262,7 @@ host/gnuradio/run_tones.sh 1 -r 2.5e9
 - **Spectrum:** a clean tone in the expected frequency band.
 - **Phaser control:** one phase per TX and RX channel.
 
-The flowgraphs for 1, 2, 4, 8 and 16 channels and their options are in [host/gnuradio/README.md](host/gnuradio/README.md).
+The flowgraphs for 1, 2, 4, 8 and 16 channels and their options are in [host/gnuradio/README.md](host/gnuradio/README.md). A GPU waterfall of every channel, in a Qt window or a browser, is in [host/gnuradio/rfsoc_spectrogram/README.md](host/gnuradio/rfsoc_spectrogram/README.md).
 
 ## 5G NR with OCUDU and Duranta
 

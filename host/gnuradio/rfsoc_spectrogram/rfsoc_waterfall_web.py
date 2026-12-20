@@ -2,7 +2,7 @@
 """Web waterfall: the GPU spectrogram of rfsoc_spectrogram in a browser.
 
   uhd-rfsoc env PYTHONPATH=<this dir> python3 rfsoc_waterfall_web.py --nch 4 --addr <board-ip>
-  (host/gnuradio/run_waterfall_web.sh does that)  then open  http://127.0.0.1:8080
+  (host/gnuradio/run.sh waterfall-web does that)  then open  http://127.0.0.1:8080
 
 The same pipeline as the GNU Radio flowgraphs (UHD rx_streamer -> GPU: window,
 cuFFT, average or peak-hold), with the plotting in the page: one waterfall per

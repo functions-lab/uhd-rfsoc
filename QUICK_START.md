@@ -108,8 +108,8 @@ cmake --build host/build -j && sudo cmake --install host/build
 
 ```sh
 uhd_find_devices --args type=rfsoc          # the board answers; no root needed
-host/gnuradio/run_tones.sh 4                # ZCU216: 4T4R at 625 MS/s per channel
-host/gnuradio/run_tones.sh 1 -r 2.5e9       # RFSoC 4x2: 1T1R at 2500 MS/s
+host/gnuradio/run.sh tones 4                 # ZCU216: 4T4R at 625 MS/s per channel
+host/gnuradio/run.sh tones 1 -r 2.5e9        # RFSoC 4x2: 1T1R at 2500 MS/s
 ```
 
 Run it from a terminal on the PC's desktop; it asks for the sudo password,
