@@ -6,6 +6,11 @@ power, average or peak-hold; one spectrum line per channel and line period
 goes to a display. The samples bypass GNU Radio, whose UHD source cannot carry
 2.5 GS/s (measured: ~700 MS/s at 1 channel, ~275 MS/s at 4, ~40 MS/s at 16).
 
+![4-channel GPU waterfall in the Qt window](waterfall_4ch_live.gif)
+
+*Four channels at 625 MS/s each, centred at 915 MHz. During this 10 s recording
+the GPU pipeline dropped 8 batches, at most 1.7 ms of samples.*
+
 ```sh
 host/gnuradio/run.sh waterfall 4 --addr <board-ip>        # Qt window (grc/waterfall_<N>ch.grc)
 host/gnuradio/run.sh waterfall-web 4 --addr <board-ip>    # browser: http://127.0.0.1:8080
