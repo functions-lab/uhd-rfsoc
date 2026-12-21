@@ -38,6 +38,11 @@ checks what.
 ## Reading results correctly
 - `benchmark_rate` exits 0 even with errors unless every threshold is 0:
   `bench_strict.sh` passes `--overrun/--underrun/--drop/--seq-threshold 0`.
+- `benchmark_rate` stops counting underruns at the first burst ACK, and the
+  module's restart after an underflow (`tx_realign`) produces one: its count
+  is a lower bound (4 reported for 4803 was seen). Zero is zero. The FPGA's
+  count is in the "events from the FPGA" line of `UHD_RFSOC_TX_STATS=1`, which
+  `core_sweep.py` uses.
 - Attribute losses: `ethtool -S <iface> | grep -E "rx_discards_phy|rx_out_of_buffer"`
   (NIC/PCIe) vs. the module's "DPDK RX closed" line (ring-full polls,
   overflows, imissed = host) vs. the FPGA (daemon `stats`: udp_streamer

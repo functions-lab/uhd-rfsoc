@@ -118,6 +118,8 @@ std::string fpga_mac(const std::string& override_mac,
 #include <rte_ether.h>
 #include <rte_flow.h>
 #include <rte_ip.h>
+#include <sys/prctl.h>
+#include <time.h>
 #include <rte_launch.h>
 #include <rte_lcore.h>
 #include <rte_mbuf.h>
@@ -396,9 +398,11 @@ void eal_init_once(const uhd::device_addr_t& args,
     }
     if (not has_lcore_opt(toks)) {
         std::vector<unsigned> l{main_core};
-        for (unsigned c : rx_cores)
-            l.push_back(c);
-        l.push_back(tx_core);
+        if (io_mode_of(args) != io_mode::in_line) {
+            for (unsigned c : rx_cores)
+                l.push_back(c);
+            l.push_back(tx_core);
+        }
         std::string s;
         std::set<unsigned> seen;
         for (unsigned c : l)
@@ -471,6 +475,26 @@ void eal_init_once(const uhd::device_addr_t& args,
 // ---------------------------------------------------------------------------
 // port
 // ---------------------------------------------------------------------------
+namespace {
+struct tx_loop;
+}
+//! io_mode=shared: what the one lcore polls. It runs while an RX or a TX
+//! session is attached; each can come and go while the other streams.
+struct shared_io
+{
+    unsigned lcore = 0;
+    double nap_us  = 0;
+    std::mutex m; // attach / detach
+    std::atomic<uint64_t> rounds{0};
+    std::atomic<bool> stop{false};
+    bool running = false;
+    int users    = 0;
+    std::atomic<void*> rx{nullptr}; // rx_session_impl::worker
+    std::atomic<tx_loop*> tx{nullptr};
+
+    void attach(); // after a session's pointer was set: start the lcore if needed
+    void detach(); // after it was cleared: returns once the lcore has let go of it
+};
 class port
 {
 public:
@@ -481,6 +505,10 @@ public:
     int sock_id = 0;
     std::vector<unsigned> rx_cores;
     unsigned tx_core = 1;
+    io_mode mode     = io_mode::split;
+    double nap_us    = 0; // io_nap_us
+    //! io_mode=shared: the one lcore and what it polls
+    std::shared_ptr<shared_io> shared;
     uint16_t rxd = 4096, txd = 4096, min_rxq = 1;
     //! RX mbufs per queue that zero-copy rings may hold (0: copy mode)
     size_t zc_frames = 0;
@@ -668,6 +696,32 @@ std::string cpu_list(const std::vector<unsigned>& v)
     return s;
 }
 
+io_mode io_mode_of(const uhd::device_addr_t& args)
+{
+    const std::string m = args.get("io_mode", "split");
+    if (m == "split")
+        return io_mode::split;
+    if (m == "shared")
+        return io_mode::shared;
+    if (m == "inline")
+        return io_mode::in_line;
+    throw uhd::value_error("rfsoc: io_mode=" + m + " (split, shared or inline)");
+}
+
+double io_nap_us(const uhd::device_addr_t& args)
+{
+    return std::max(0.0, std::min(1000.0, parse_double(args.get("io_nap_us", "0"), "io_nap_us")));
+}
+
+void nap(double us)
+{
+    // the default 50 us timer slack would make a 10 us nap 60 us long
+    thread_local const bool slack = ::prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0) == 0;
+    (void)slack;
+    const timespec ts{0, long(us * 1000.0)};
+    ::nanosleep(&ts, nullptr);
+}
+
 const cpu_layout& default_layout()
 {
     static const cpu_layout L = [] {
@@ -760,6 +814,12 @@ port_sptr open_port(const uhd::device_addr_t& args, const local_iface& ifc, size
     const cpu_layout& L = default_layout();
     p->rx_cores     = parse_cpus(args.get("dpdk_rx_cores", cpu_list(L.rx)), "dpdk_rx_cores");
     p->tx_core      = parse_cpus(args.get("dpdk_tx_core", std::to_string(L.tx)), "dpdk_tx_core").at(0);
+    p->mode   = io_mode_of(args);
+    p->nap_us = io_nap_us(args);
+    if (p->mode == io_mode::shared) { // one lcore for everything
+        p->rx_cores.resize(1);
+        p->tx_core = p->rx_cores[0];
+    }
     const unsigned main_core =
         parse_cpus(args.get("dpdk_main_core", std::to_string(L.main)), "dpdk_main_core").at(0);
     auto clamp_arg = [&](const char* k, const char* def, long long lo, long long hi) {
@@ -786,12 +846,13 @@ port_sptr open_port(const uhd::device_addr_t& args, const local_iface& ifc, size
     // one DIMM channel that halved sc16 TX at 12 GB/s (54 % -> 100 %
     // measured with 16 channels at the link rate).
     p->tx_pool_ops = args.has_key("dpdk_tx_pool_ops") ? ops_arg("dpdk_tx_pool_ops") : "stack";
-    for (unsigned c : p->rx_cores)
-        if (c == p->tx_core or c == main_core)
-            throw uhd::value_error("rfsoc: dpdk_rx_cores must not contain dpdk_tx_core ("
+    if (p->mode != io_mode::in_line)
+        for (unsigned c : p->rx_cores)
+            if ((p->mode == io_mode::split and c == p->tx_core) or c == main_core)
+                throw uhd::value_error("rfsoc: dpdk_rx_cores must not contain dpdk_tx_core ("
                                    + std::to_string(p->tx_core) + ") or dpdk_main_core ("
                                    + std::to_string(main_core) + ")");
-    if (p->tx_core == main_core)
+    if (p->mode != io_mode::in_line and p->tx_core == main_core)
         throw uhd::value_error("rfsoc: dpdk_tx_core must differ from dpdk_main_core");
 
     std::string pci = args.get("dpdk_port", "");
@@ -837,16 +898,30 @@ port_sptr open_port(const uhd::device_addr_t& args, const local_iface& ifc, size
         ZLOG_WARN("DPDK: port " << pci << " MAC " << pm << " differs from the host data MAC "
                                 << ifc.mac << " (" << ifc.name
                                 << ") that the FPGA is told to send to");
-    for (unsigned c : p->rx_cores)
+    if (p->mode != io_mode::in_line)
+      for (unsigned c : p->rx_cores)
         if (not rte_lcore_is_enabled(c) or c == rte_get_main_lcore())
             throw uhd::value_error("rfsoc: dpdk_rx_cores: CPU " + std::to_string(c)
                                    + " is not an EAL worker lcore (EAL: " + G().eal_args + ")");
-    if (not rte_lcore_is_enabled(p->tx_core) or p->tx_core == rte_get_main_lcore())
+    if (p->mode != io_mode::in_line
+        and (not rte_lcore_is_enabled(p->tx_core) or p->tx_core == rte_get_main_lcore()))
         throw uhd::value_error("rfsoc: dpdk_tx_core " + std::to_string(p->tx_core)
                                + " is not an EAL worker lcore (EAL: " + G().eal_args + ")");
+    if (p->mode == io_mode::shared) {
+        p->shared         = std::make_shared<shared_io>();
+        p->shared->lcore  = p->tx_core;
+        p->shared->nap_us = p->nap_us;
+    }
     G().ports[id].objects++;
-    ZLOG_INFO("DPDK: port " << pci << " (" << pm << ", " << ifc.name << "), RX lcores "
-                            << cpu_list(p->rx_cores) << ", TX lcore " << p->tx_core);
+    ZLOG_INFO("DPDK: port " << pci << " (" << pm << ", " << ifc.name << "), "
+                            << (p->mode == io_mode::in_line
+                                       ? std::string("io_mode=inline: polled by recv() and send(), no lcore")
+                                       : p->mode == io_mode::shared
+                                       ? "io_mode=shared: one lcore " + std::to_string(p->tx_core)
+                                       : "RX lcores " + cpu_list(p->rx_cores) + ", TX lcore "
+                                             + std::to_string(p->tx_core))
+                            << (p->nap_us > 0 ? ", naps of " + std::to_string(int(p->nap_us)) + " us when idle"
+                                              : std::string()));
     // Configure and start the port now (isolated, no flows yet: nothing
     // reaches it). Starting takes up to seconds (mempools, queues); done at
     // the first streamer it would eat into the lead time of a timed command
@@ -881,10 +956,18 @@ public:
     std::vector<std::unique_ptr<worker>> workers;
     std::atomic<bool> stop{false};
     rte_eth_stats st0{};
+    bool on_shared = false;
+
+    bool poll() override; // io_mode=inline
+    std::atomic_flag polling = ATOMIC_FLAG_INIT; // inline: one poller at a time
 
     ~rx_session_impl() override
     {
         stop.store(true);
+        if (on_shared) {
+            p->shared->rx.store(nullptr, std::memory_order_release);
+            p->shared->detach();
+        }
         uint64_t pkts = 0, bad = 0, mis = 0, trunc = 0, full = 0, ovf = 0, disc = 0;
         for (auto& w : workers) {
             if (w->launched)
@@ -994,6 +1077,71 @@ void free_rx_mbufs_raw(void* const* mbufs, size_t n)
     rte_mempool_put_bulk(m[0]->pool, const_cast<void* const*>(mbufs), unsigned(n));
 }
 
+void pin_streaming_thread()
+{
+    // Two polling threads that the scheduler puts on one CPU, even for one
+    // time slice (4 ms), overflow or underflow. Each gets a CPU of its own out
+    // of those it may use: the one whose core carries the fewest pinned ones.
+    struct pin_t
+    {
+        static std::mutex& m()
+        {
+            static std::mutex x;
+            return x;
+        }
+        static std::set<unsigned>& used()
+        {
+            static std::set<unsigned> x;
+            return x;
+        }
+        int cpu = -1;
+        cpu_set_t old;
+        pin_t()
+        {
+            CPU_ZERO(&old);
+            if (pthread_getaffinity_np(pthread_self(), sizeof(old), &old) != 0 or CPU_COUNT(&old) < 2)
+                return;
+            std::lock_guard<std::mutex> l(m());
+            size_t best = SIZE_MAX;
+            for (unsigned c = 0; c < CPU_SETSIZE; c++) {
+                if (not CPU_ISSET(c, &old) or used().count(c))
+                    continue;
+                size_t n = 0;
+                std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c)
+                                + "/topology/thread_siblings_list");
+                std::string sib;
+                if (std::getline(f, sib))
+                    for (unsigned s : parse_cpus(sib, "thread siblings"))
+                        n += used().count(s);
+                if (n < best) {
+                    best = n;
+                    cpu  = int(c);
+                }
+            }
+            if (cpu < 0)
+                return;
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(cpu, &one);
+            if (pthread_setaffinity_np(pthread_self(), sizeof(one), &one) != 0) {
+                cpu = -1;
+                return;
+            }
+            used().insert(unsigned(cpu));
+            ZLOG_INFO("io_mode=inline: streaming thread pinned to CPU " << cpu);
+        }
+        ~pin_t()
+        {
+            if (cpu < 0)
+                return;
+            std::lock_guard<std::mutex> l(m());
+            used().erase(unsigned(cpu));
+        }
+    };
+    static thread_local pin_t pin;
+    (void)pin;
+}
+
 void register_thread()
 {
     // A non-EAL thread has no mempool cache: every mbuf free (recv() releasing
@@ -1022,74 +1170,52 @@ void register_thread()
 
 namespace {
 
-int rx_main(void* arg)
+//! one poll of every queue of a worker; true if a packet came
+bool rx_round(rx_session_impl::worker* w)
 {
-    auto* w            = static_cast<rx_session_impl::worker*>(arg);
     rx_session_impl* s = w->s;
     const uint16_t pid = s->p->id;
     rte_mbuf* mb[kRxBurst];
     uint8_t* bufs[kRxBurst];
     uint32_t lens[kRxBurst];
-    unsigned idle = 0;
-    while (not s->stop.load(std::memory_order_relaxed)) {
-        bool any = false;
-        for (auto& qs : w->qs) {
-            const uint16_t q = qs.first;
-            rx_sink* sink    = qs.second;
-            const bool zc     = sink->zero_copy();
-            if (sink->discarding()) {
-                // the stream overflowed: drop whole bursts (rx_sink)
-                const uint16_t n = rte_eth_rx_burst(pid, q, mb, kRxBurst);
-                if (n) {
-                    rte_pktmbuf_free_bulk(mb, n);
-                    w->discarded += n;
-                    any = true;
-                }
-                sink->note_poll();
-                continue;
+    bool any = false;
+    for (auto& qs : w->qs) {
+        const uint16_t q = qs.first;
+        rx_sink* sink    = qs.second;
+        const bool zc     = sink->zero_copy();
+        if (sink->discarding()) {
+            // the stream overflowed: drop whole bursts (rx_sink)
+            const uint16_t n = rte_eth_rx_burst(pid, q, mb, kRxBurst);
+            if (n) {
+                rte_pktmbuf_free_bulk(mb, n);
+                w->discarded += n;
+                any = true;
             }
-            const size_t room = sink->reserve(zc ? nullptr : bufs, kRxBurst);
-            if (room == 0) {
-                // consumer behind: the stream discards until it caught up, or
-                // (a sink without hysteresis) the packets stay in the NIC
-                // ring and drops show up as a TSF gap and in imissed
-                w->full++;
-                sink->note_full();
-                if (sink->overflowed())
-                    w->overflows++;
-                continue;
-            }
-            const uint16_t n = rte_eth_rx_burst(pid, q, mb, uint16_t(room));
-            if (n == 0) {
-                sink->note_poll();
-                continue;
-            }
-            any = true;
-            const size_t maxb = sink->slot_bytes();
-            size_t k          = 0;
-            if (zc) {
-                void* zm[kRxBurst];
-                uint8_t* zp[kRxBurst];
-                for (uint16_t i = 0; i < n; i++) {
-                    const uint8_t* pay = nullptr;
-                    uint32_t plen      = 0;
-                    const frame_kind fk =
-                        parse_frame(mb[i], s->ip_be, s->port_base, s->nq, q, pay, plen, kStreamPortSpan);
-                    if (fk != FRAME_OK) {
-                        (fk == FRAME_MISSTEERED ? w->missteered : w->bad)++;
-                        rte_pktmbuf_free(mb[i]);
-                        continue;
-                    }
-                    zm[k]     = mb[i];
-                    zp[k]     = const_cast<uint8_t*>(pay);
-                    lens[k++] = plen;
-                }
-                if (k)
-                    sink->commit_zc(zm, zp, lens, k);
-                sink->note_poll();
-                w->pkts += n;
-                continue;
-            }
+            sink->note_poll();
+            continue;
+        }
+        const size_t room = sink->reserve(zc ? nullptr : bufs, kRxBurst);
+        if (room == 0) {
+            // consumer behind: the stream discards until it caught up, or
+            // (a sink without hysteresis) the packets stay in the NIC
+            // ring and drops show up as a TSF gap and in imissed
+            w->full++;
+            sink->note_full();
+            if (sink->overflowed())
+                w->overflows++;
+            continue;
+        }
+        const uint16_t n = rte_eth_rx_burst(pid, q, mb, uint16_t(room));
+        if (n == 0) {
+            sink->note_poll();
+            continue;
+        }
+        any = true;
+        const size_t maxb = sink->slot_bytes();
+        size_t k          = 0;
+        if (zc) {
+            void* zm[kRxBurst];
+            uint8_t* zp[kRxBurst];
             for (uint16_t i = 0; i < n; i++) {
                 const uint8_t* pay = nullptr;
                 uint32_t plen      = 0;
@@ -1097,28 +1223,78 @@ int rx_main(void* arg)
                     parse_frame(mb[i], s->ip_be, s->port_base, s->nq, q, pay, plen, kStreamPortSpan);
                 if (fk != FRAME_OK) {
                     (fk == FRAME_MISSTEERED ? w->missteered : w->bad)++;
+                    rte_pktmbuf_free(mb[i]);
                     continue;
                 }
-                if (plen > maxb) {
-                    w->trunc++;
-                    continue;
-                }
-                rte_memcpy(bufs[k], pay, plen);
+                zm[k]     = mb[i];
+                zp[k]     = const_cast<uint8_t*>(pay);
                 lens[k++] = plen;
             }
-            rte_pktmbuf_free_bulk(mb, n);
             if (k)
-                sink->commit(lens, k);
+                sink->commit_zc(zm, zp, lens, k);
             sink->note_poll();
             w->pkts += n;
+            continue;
         }
+        for (uint16_t i = 0; i < n; i++) {
+            const uint8_t* pay = nullptr;
+            uint32_t plen      = 0;
+            const frame_kind fk =
+                parse_frame(mb[i], s->ip_be, s->port_base, s->nq, q, pay, plen, kStreamPortSpan);
+            if (fk != FRAME_OK) {
+                (fk == FRAME_MISSTEERED ? w->missteered : w->bad)++;
+                continue;
+            }
+            if (plen > maxb) {
+                w->trunc++;
+                continue;
+            }
+            rte_memcpy(bufs[k], pay, plen);
+            lens[k++] = plen;
+        }
+        rte_pktmbuf_free_bulk(mb, n);
+        if (k)
+            sink->commit(lens, k);
+        sink->note_poll();
+        w->pkts += n;
+    }
+    return any;
+}
+
+bool rx_session_impl::poll()
+{
+    if (p->mode != io_mode::in_line or polling.test_and_set(std::memory_order_acquire))
+        return false;
+    const bool any = rx_round(workers.front().get());
+    polling.clear(std::memory_order_release);
+    return any;
+}
+
+//! a poller's idle policy: spin, then nap. Without io_nap_us the nap is 20 us
+//! after ~1-2 ms of empty rounds; with it, io_nap_us after a few empty rounds.
+struct idler
+{
+    const unsigned limit;
+    const double us;
+    unsigned n = 0;
+    explicit idler(double nap_us) : limit(nap_us > 0 ? 4 : 20000), us(nap_us > 0 ? nap_us : 20) {}
+    void operator()(bool any)
+    {
         if (any)
-            idle = 0;
-        else if (++idle > 20000)
-            std::this_thread::sleep_for(std::chrono::microseconds(20)); // idle: stop burning the core
+            n = 0;
+        else if (++n > limit)
+            nap(us);
         else
             rte_pause();
     }
+};
+
+int rx_main(void* arg)
+{
+    auto* w = static_cast<rx_session_impl::worker*>(arg);
+    idler idle(w->s->p->nap_us);
+    while (not w->s->stop.load(std::memory_order_relaxed))
+        idle(rx_round(w));
     return 0;
 }
 
@@ -1205,7 +1381,9 @@ std::unique_ptr<rx_session> start_rx(const port_sptr& p,
         }
         rte_eth_stats_get(p->id, &s->st0);
     }
-    const size_t ncores = std::min<size_t>(p->rx_cores.size(), s->nq);
+    // inline and shared: one poller for every queue
+    const size_t ncores =
+        p->mode == io_mode::split ? std::min<size_t>(p->rx_cores.size(), s->nq) : 1;
     for (size_t j = 0; j < ncores; j++) {
         auto w   = std::make_unique<rx_session_impl::worker>();
         w->s     = s.get();
@@ -1216,7 +1394,19 @@ std::unique_ptr<rx_session> start_rx(const port_sptr& p,
         s->workers.push_back(std::move(w));
     }
     std::string map;
-    for (auto& w : s->workers) {
+    if (p->mode == io_mode::shared) {
+        p->shared->rx.store(s->workers.front().get(), std::memory_order_release);
+        try {
+            p->shared->attach();
+        } catch (...) {
+            p->shared->rx.store(nullptr);
+            throw;
+        }
+        s->on_shared = true;
+        map          = " shared lcore " + std::to_string(p->shared->lcore);
+    } else if (p->mode == io_mode::in_line) {
+        map = " polled by recv()";
+    } else for (auto& w : s->workers) {
         if (rte_eal_get_lcore_state(w->lcore) != WAIT)
             throw uhd::runtime_error("rfsoc: DPDK lcore " + std::to_string(w->lcore) + " is busy");
         const int rc = rte_eal_remote_launch(rx_main, w.get(), w->lcore);
@@ -1251,6 +1441,27 @@ public:
     uint16_t ip_id     = 0;
     bool active = false, launched = false;
     std::atomic<bool> stop{false}, abort{false};
+    std::atomic<bool> burst_done{false}; // release_hold()
+    std::atomic<bool> drained{false};    // shared: stopped and nothing left to send
+    bool on_shared = false;
+    std::unique_ptr<tx_loop> loop;
+    std::atomic_flag polling = ATOMIC_FLAG_INIT; // inline: one poller at a time
+    bool polled() const
+    {
+        return p->mode == io_mode::in_line;
+    }
+    void poll(bool only_if_free) override;
+    void release_hold() override
+    {
+        if (not polled())
+            return;
+        burst_done.store(true, std::memory_order_relaxed);
+        while (rte_ring_count(ring)) // the burst's tail is behind the hold
+            poll(false);
+        poll(false);
+        burst_done.store(false, std::memory_order_relaxed);
+    }
+    tx_session_impl();
     std::atomic<uint64_t> pkts{0}, stalls{0};
     rte_eth_stats st0{};
     // TX status (Protocol §7): flow -> status queue, polled by the TX lcore
@@ -1341,7 +1552,9 @@ public:
             done += rte_ring_sp_enqueue_burst(
                 ring, reinterpret_cast<void* const*>(slots.data() + done), unsigned(n - done), nullptr);
             if (done < n) {
-                if (clk::now() > dl or rte_eal_get_lcore_state(p->tx_core) != RUNNING) {
+                if (polled())
+                    poll(false);
+                if (clk::now() > dl or (not polled() and rte_eal_get_lcore_state(p->tx_core) != RUNNING)) {
                     for (size_t i = 0; i < done; i++)
                         slots[i] = nullptr;
                     throw uhd::io_error("rfsoc: DPDK TX lcore " + std::to_string(p->tx_core)
@@ -1352,6 +1565,8 @@ public:
         }
         for (size_t i = 0; i < n; i++)
             slots[i] = nullptr;
+        if (polled())
+            poll(false);
     }
 
     //! n full-size frames to UDP port 9 of the FPGA (it ignores them), through
@@ -1372,23 +1587,40 @@ public:
             done += k;
         }
         const auto dl = clk::now() + std::chrono::seconds(1);
-        while (pkts.load() - p0 < n and clk::now() < dl)
+        while (pkts.load() - p0 < n and clk::now() < dl) {
+            poll(false);
             rte_pause();
+        }
         warmed    = pkts.load() - p0;
         in_warmup = false;
     }
     uint64_t warmed = 0;
+    bool _round();
 
     ~tx_session_impl() override
     {
         stop.store(true);
+        const auto dl = clk::now() + std::chrono::seconds(2);
         if (launched) {
             // it exits once the ring is empty; give queued packets a moment
-            const auto dl = clk::now() + std::chrono::seconds(2);
             while (rte_eal_get_lcore_state(p->tx_core) == RUNNING and clk::now() < dl)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             abort.store(true);
             rte_eal_wait_lcore(p->tx_core);
+        } else if (on_shared) {
+            while (not drained.load(std::memory_order_acquire) and clk::now() < dl)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            abort.store(true);
+            while (not drained.load(std::memory_order_acquire))
+                rte_pause(); // the next round frees what is left
+            p->shared->tx.store(nullptr, std::memory_order_release);
+            p->shared->detach();
+        } else if (polled() and loop and ring) {
+            while (_round() and clk::now() < dl)
+                rte_pause();
+            abort.store(true);
+            while (_round())
+                rte_pause();
         }
         size_t left = 0;
         if (ring) {
@@ -1438,50 +1670,40 @@ public:
     }
 };
 
-//! the TX lcore: the TX ring -> the NIC, and the status queue -> the sink.
-//! It never sleeps while packets or status flow; after 50 ms of neither it
-//! naps 20 us per round.
-int tx_main(void* arg)
+//! The TX side: the TX ring -> the NIC, and the status queue -> the sink, one
+//! round at a time, by whichever thread polls it (io_mode). A round never
+//! waits, so RX on the same lcore is not held up by a full NIC queue.
+struct tx_loop
 {
-    auto* s            = static_cast<tx_session_impl*>(arg);
-    const uint16_t pid = s->p->id;
-    rte_mbuf* mb[kTxBurst];
-    rte_mbuf* rb[kStatusBurst];
-    const uint64_t hz     = rte_get_tsc_hz();
-    const uint64_t idle_t = hz / 20;
-    uint64_t last_active  = rte_get_tsc_cycles();
-    // in order to the NIC; retries while it is full
-    auto xmit = [&](rte_mbuf** v, unsigned n) {
-        unsigned sent = 0;
-        while (sent < n) {
-            sent += rte_eth_tx_burst(pid, 0, v + sent, uint16_t(n - sent));
-            if (sent < n) {
-                if (s->abort.load(std::memory_order_relaxed)) {
-                    rte_pktmbuf_free_bulk(v + sent, n - sent);
-                    break;
-                }
-                s->stalls.fetch_add(1, std::memory_order_relaxed);
-                rte_pause();
-            }
-        }
-        s->pkts.fetch_add(sent, std::memory_order_relaxed);
-    };
+    tx_session_impl* s; // owns this
     // credit gate: packets in order, released to the NIC while the FPGA has
     // room (set_credit); without a gate they go out at once
-    std::vector<rte_mbuf*> fifo(kGateFifo);
-    std::vector<uint64_t> ends(kGateFifo); // released words at the end of each in-flight packet
-    size_t fh = 0, ft = 0;                 // fifo head (next to send), tail (next free)
-    size_t eh = 0, et = 0;                 // ends head / tail
-    uint64_t released = 0, gen_seen = s->gate_gen.load(std::memory_order_acquire);
-    uint64_t hold_t0  = 0;
+    std::vector<rte_mbuf*> fifo = std::vector<rte_mbuf*>(kGateFifo);
+    std::vector<uint64_t> ends  = std::vector<uint64_t>(kGateFifo); // released words at the end of each in-flight packet
+    size_t fh = 0, ft = 0; // fifo head (next to send), tail (next free)
+    size_t eh = 0, et = 0; // ends head / tail
+    uint64_t released = 0, gen_seen, hold_t0 = 0;
     bool held_for_credit = false;
-    auto queue = [&](rte_mbuf** v, unsigned n) {
+    // untimed-burst prefill: packets held from a marked one on
+    rte_mbuf* held[kMaxPrefill];
+    unsigned nheld    = 0;
+    bool holding      = false;
+    uint64_t hold_end = 0;
+    size_t prefill    = 0; // packets the current hold waits for (set when it starts)
+    bool moved        = false; // the last round moved a packet (not only waited)
+
+    explicit tx_loop(tx_session_impl* s_) : s(s_), gen_seen(s_->gate_gen.load(std::memory_order_acquire)) {}
+
+    void queue(rte_mbuf** v, unsigned n)
+    {
         for (unsigned i = 0; i < n; i++)
             fifo[(ft++) & (kGateFifo - 1)] = v[i];
         s->gate_max_queued = std::max<uint64_t>(s->gate_max_queued, ft - fh);
-    };
-    // send what the credit allows; true if packets wait for credit
-    auto drain = [&]() -> bool {
+    }
+
+    //! send what the credit and the NIC queue take
+    void drain()
+    {
         const auto* cons_p = s->gate_consumed.load(std::memory_order_acquire);
         const uint64_t g   = s->gate_gen.load(std::memory_order_acquire);
         if (g != gen_seen) { // new baseline (stream_setup_tx)
@@ -1492,56 +1714,68 @@ int tx_main(void* arg)
         while (fh != ft) {
             unsigned k = 0;
             rte_mbuf* out[kTxBurst];
+            uint64_t end[kTxBurst]; // released words after out[i]
             if (not cons_p) {
-                while (fh != ft and k < kTxBurst)
-                    out[k++] = fifo[(fh++) & (kGateFifo - 1)];
+                for (; fh + k != ft and k < kTxBurst; k++)
+                    out[k] = fifo[(fh + k) & (kGateFifo - 1)];
             } else {
-                const uint64_t cons  = cons_p->load(std::memory_order_acquire);
-                const uint64_t bw    = s->gate_buf_words.load(std::memory_order_relaxed);
-                const uint64_t mp    = s->gate_max_pkts.load(std::memory_order_relaxed);
-                const uint32_t hb    = s->gate_hdr.load(std::memory_order_relaxed);
-                const uint32_t wb    = s->gate_word.load(std::memory_order_relaxed);
+                const uint64_t cons = cons_p->load(std::memory_order_acquire);
+                const uint64_t bw   = s->gate_buf_words.load(std::memory_order_relaxed);
+                const uint64_t mp   = s->gate_max_pkts.load(std::memory_order_relaxed);
+                const uint32_t hb   = s->gate_hdr.load(std::memory_order_relaxed);
+                const uint32_t wb   = s->gate_word.load(std::memory_order_relaxed);
                 while (eh != et and ends[eh & (kGateFifo - 1)] <= cons)
                     eh++;
-                while (fh != ft and k < kTxBurst) {
-                    rte_mbuf* m        = fifo[fh & (kGateFifo - 1)];
+                uint64_t rel = released;
+                for (; fh + k != ft and k < kTxBurst; k++) {
+                    rte_mbuf* m        = fifo[(fh + k) & (kGateFifo - 1)];
                     const uint32_t pay = m->data_len > kEthIpUdp + hb ? uint32_t(m->data_len - kEthIpUdp - hb) : 0;
                     const uint64_t w   = pay / wb;
-                    const uint64_t inflight = released > cons ? released - cons : 0;
-                    if (inflight + w > bw or (et - eh) + 1 > mp or (et - eh) + 1 > kGateFifo)
+                    const uint64_t inflight = rel > cons ? rel - cons : 0;
+                    if (inflight + w > bw or (et - eh) + k + 1 > mp or (et - eh) + k + 1 > kGateFifo)
                         break;
-                    released += w;
-                    ends[(et++) & (kGateFifo - 1)] = released;
-                    out[k++] = m;
-                    fh++;
+                    rel += w;
+                    end[k] = rel;
+                    out[k] = m;
                 }
-            }
-            if (k == 0) {
-                if (not held_for_credit) {
-                    held_for_credit = true;
-                    hold_t0         = rte_get_tsc_cycles();
-                    s->gate_holds++;
+                if (k == 0) {
+                    if (not held_for_credit) {
+                        held_for_credit = true;
+                        hold_t0         = rte_get_tsc_cycles();
+                        s->gate_holds++;
+                    }
+                    return;
                 }
-                return true;
             }
             if (held_for_credit) {
                 held_for_credit = false;
                 s->gate_hold_cycles += rte_get_tsc_cycles() - hold_t0;
             }
-            xmit(out, k);
+            const unsigned sent = rte_eth_tx_burst(s->p->id, 0, out, uint16_t(k));
+            if (cons_p)
+                for (unsigned i = 0; i < sent; i++) {
+                    released = end[i];
+                    ends[(et++) & (kGateFifo - 1)] = released;
+                }
+            fh += sent;
+            moved = moved or sent;
+            s->pkts.fetch_add(sent, std::memory_order_relaxed);
+            if (sent < k) { // NIC queue full: the rest in the next round
+                s->stalls.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
         }
-        return false;
-    };
-    // untimed-burst prefill: packets held from a marked one on
-    rte_mbuf* held[kMaxPrefill];
-    unsigned nheld        = 0;
-    bool holding          = false;
-    uint64_t hold_end     = 0;
-    size_t prefill        = 0; // packets the current hold waits for (set when it starts)
-    while (true) {
+    }
+
+    //! false: nothing happened and nothing is waiting
+    bool round()
+    {
         bool any = false;
+        moved    = false;
+        rte_mbuf* mb[kTxBurst];
         if (s->sink) {
-            const uint16_t k = rte_eth_rx_burst(pid, s->squeue, rb, kStatusBurst);
+            rte_mbuf* rb[kStatusBurst];
+            const uint16_t k = rte_eth_rx_burst(s->p->id, s->squeue, rb, kStatusBurst);
             for (uint16_t i = 0; i < k; i++) {
                 const uint8_t* pay = nullptr;
                 uint32_t plen      = 0;
@@ -1554,7 +1788,7 @@ int tx_main(void* arg)
             }
             if (k) {
                 rte_pktmbuf_free_bulk(rb, k);
-                any = true;
+                any = moved = true;
             }
         }
         // only take from the ring while the gate FIFO has room for a burst
@@ -1562,7 +1796,7 @@ int tx_main(void* arg)
             ? rte_ring_sc_dequeue_burst(s->ring, reinterpret_cast<void**>(mb), kTxBurst, nullptr)
             : 0u;
         if (n) {
-            any        = true;
+            any = moved = true;
             unsigned i = 0;
             if (not holding)
                 prefill = s->prefill_pkts.load(std::memory_order_relaxed);
@@ -1591,8 +1825,8 @@ int tx_main(void* arg)
         }
         if (holding) {
             const bool timeout = rte_get_tsc_cycles() >= hold_end;
-            if (nheld >= prefill or timeout or s->stop.load(std::memory_order_relaxed)
-                or s->abort.load(std::memory_order_relaxed)) {
+            if (nheld >= prefill or timeout or s->burst_done.load(std::memory_order_relaxed)
+                or s->stop.load(std::memory_order_relaxed) or s->abort.load(std::memory_order_relaxed)) {
                 if (timeout and nheld < prefill)
                     s->prefill_timeouts++;
                 queue(held, nheld);
@@ -1610,20 +1844,110 @@ int tx_main(void* arg)
                 any = true; // waiting for credit: keep polling the status queue
             }
         }
-        if (any) {
-            last_active = rte_get_tsc_cycles();
+        return any;
+    }
+};
+
+tx_session_impl::tx_session_impl() : loop(std::make_unique<tx_loop>(this)) {}
+bool tx_session_impl::_round()
+{
+    return loop->round();
+}
+
+void tx_session_impl::poll(bool only_if_free)
+{
+    if (not polled())
+        return;
+    while (polling.test_and_set(std::memory_order_acquire)) {
+        if (only_if_free)
+            return;
+        rte_pause();
+    }
+    loop->round();
+    polling.clear(std::memory_order_release);
+}
+
+//! the TX lcore (io_mode=split). It never sleeps while packets or status
+//! flow; after 50 ms of neither it naps 20 us per round. With io_nap_us it
+//! also naps while packets only wait for credit.
+int tx_main(void* arg)
+{
+    auto* s               = static_cast<tx_session_impl*>(arg);
+    const double nap_us   = s->p->nap_us;
+    const uint64_t idle_t = rte_get_tsc_hz() / 20;
+    uint64_t last_active  = rte_get_tsc_cycles();
+    idler idle(nap_us);
+    while (true) {
+        const bool any = s->loop->round();
+        if (not any and s->stop.load(std::memory_order_relaxed))
+            break;
+        if (nap_us > 0) {
+            idle(s->loop->moved);
             continue;
         }
-        if (s->stop.load(std::memory_order_relaxed))
-            break;
-        if (rte_get_tsc_cycles() - last_active > idle_t)
-            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        if (any)
+            last_active = rte_get_tsc_cycles();
+        else if (rte_get_tsc_cycles() - last_active > idle_t)
+            nap(20);
         else
             rte_pause();
     }
     return 0;
 }
 
+//! the one lcore of io_mode=shared: RX and TX rounds in turn
+int shared_main(void* arg)
+{
+    auto* io = static_cast<shared_io*>(arg);
+    idler idle(io->nap_us);
+    while (not io->stop.load(std::memory_order_acquire)) {
+        bool busy = false;
+        if (void* w = io->rx.load(std::memory_order_acquire))
+            busy = rx_round(static_cast<rx_session_impl::worker*>(w));
+        if (auto* t = io->tx.load(std::memory_order_acquire)) {
+            const bool any = t->round();
+            if (not any and t->s->stop.load(std::memory_order_relaxed))
+                t->s->drained.store(true, std::memory_order_release);
+            busy = busy or (io->nap_us > 0 ? t->moved : any);
+        }
+        io->rounds.fetch_add(1, std::memory_order_release);
+        idle(busy);
+    }
+    return 0;
+}
+
+} // namespace
+
+void shared_io::attach()
+{
+    std::lock_guard<std::mutex> l(m);
+    users++;
+    if (running)
+        return;
+    stop.store(false);
+    if (rte_eal_get_lcore_state(lcore) != WAIT or rte_eal_remote_launch(shared_main, this, lcore) != 0) {
+        users--;
+        throw uhd::runtime_error("rfsoc: DPDK lcore " + std::to_string(lcore) + " is busy");
+    }
+    running = true;
+}
+
+void shared_io::detach()
+{
+    std::lock_guard<std::mutex> l(m);
+    if (--users == 0) {
+        stop.store(true, std::memory_order_release);
+        rte_eal_wait_lcore(lcore);
+        running = false;
+        return;
+    }
+    // two more completed rounds: the last one began after the pointer went
+    const uint64_t r = rounds.load(std::memory_order_acquire);
+    while (rounds.load(std::memory_order_acquire) < r + 2)
+        rte_pause();
+}
+
+namespace {
 } // namespace
 
 std::unique_ptr<tx_session> start_tx(const port_sptr& p,
@@ -1692,21 +2016,34 @@ std::unique_ptr<tx_session> start_tx(const port_sptr& p,
             s->sink = status;
         }
     }
-    if (rte_eal_get_lcore_state(p->tx_core) != WAIT)
-        throw uhd::runtime_error("rfsoc: DPDK TX lcore " + std::to_string(p->tx_core) + " is busy");
-    const int rc = rte_eal_remote_launch(tx_main, s.get(), p->tx_core);
-    if (rc != 0)
-        throw uhd::runtime_error("rfsoc: rte_eal_remote_launch(TX lcore "
-                                 + std::to_string(p->tx_core) + "): " + rte_err(rc));
-    s->launched = true;
+    if (p->mode == io_mode::shared) {
+        p->shared->tx.store(s->loop.get(), std::memory_order_release);
+        try {
+            p->shared->attach();
+        } catch (...) {
+            p->shared->tx.store(nullptr);
+            throw;
+        }
+        s->on_shared = true;
+    } else if (p->mode == io_mode::split) {
+        if (rte_eal_get_lcore_state(p->tx_core) != WAIT)
+            throw uhd::runtime_error("rfsoc: DPDK TX lcore " + std::to_string(p->tx_core) + " is busy");
+        const int rc = rte_eal_remote_launch(tx_main, s.get(), p->tx_core);
+        if (rc != 0)
+            throw uhd::runtime_error("rfsoc: rte_eal_remote_launch(TX lcore "
+                                     + std::to_string(p->tx_core) + "): " + rte_err(rc));
+        s->launched = true;
+    }
     if (ep.warmup_pkts)
         s->warmup(ep.warmup_pkts);
     ZLOG_INFO("DPDK TX: " << ep.src_ip << ":" << ep.src_port << " (" << mac_str(p->mac) << ") -> "
-                          << ep.dst_ip << ":" << ep.dst_port << " (" << ep.dst_mac << "), lcore "
-                          << p->tx_core
+                          << ep.dst_ip << ":" << ep.dst_port << " (" << ep.dst_mac << "), "
+                          << (p->mode == io_mode::in_line ? std::string("polled by send()")
+                                                          : "lcore " + std::to_string(p->tx_core))
                           << (s->sink ? ", TX status " + ep.src_ip + ":" + std::to_string(s->sport)
                                             + " -> queue " + std::to_string(s->squeue)
-                                            + " (polled by the TX lcore)"
+                                            + (p->mode == io_mode::in_line ? " (polled by send())"
+                                                                           : " (polled by the TX lcore)")
                                       : std::string()));
     return s;
 }

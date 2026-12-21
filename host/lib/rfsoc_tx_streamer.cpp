@@ -93,6 +93,11 @@ tx_streamer_impl::tx_streamer_impl(
     _drain_timeout = parse_double(arg("tx_drain_timeout", "2.0"), "tx_drain_timeout");
     _max_pkts      = size_t(std::max(1LL, parse_ll(arg("tx_max_pkts", "2040"), "tx_max_pkts")));
     _hq_us         = std::max(0.0, parse_double(arg("tx_host_queue_us", "20000"), "tx_host_queue_us"));
+    _inline        = dpdk::io_mode_of(_st->args) == dpdk::io_mode::in_line;
+    _nap_us        = dpdk::io_nap_us(_st->args);
+    _pin           = _inline and _st->args.get("app_cpus", "") != "all";
+    if (_inline)
+        _hq_us = 0; // nobody would release a host queue between two send()s
     _realign       = arg("tx_realign", "1") != "0";
     _realign_margin_s =
         std::max(0.0, parse_double(arg("tx_realign_margin_us", "300"), "tx_realign_margin_us")) * 1e-6;
@@ -215,6 +220,8 @@ tx_streamer_impl::tx_streamer_impl(
     _plan.resize(kBatch);
     _asm.resize(kBatch);
     _batch_len.resize(kBatch);
+    if (_st->auto_workers and _st->txp())
+        _size_pool();
     _warm_up(size_t(std::max(0LL, parse_ll(arg("tx_warmup_rounds", "4"), "tx_warmup_rounds"))));
 }
 
@@ -258,6 +265,22 @@ void tx_streamer_impl::_warm_up(size_t rounds)
         pp = pkt_plan{};
 }
 
+void tx_streamer_impl::_size_pool()
+{
+    const size_t n = _spp / _nchan, pkts = kBatch;
+    std::vector<uint8_t> out(pkts * _spp * _otw->slot_bytes + 64, 0);
+    std::vector<std::vector<uint8_t>> in(
+        _dev_chans.size(), std::vector<uint8_t>(pkts * n * _bytes_per_cpu_item + 64, 0));
+    const void* ins[kMaxChans] = {};
+    for (size_t i = 0; i < in.size(); i++)
+        ins[i] = in[i].data();
+    const double rate = measure_rate(double(pkts * _spp), [&] {
+        for (size_t p = 0; p < pkts; p++)
+            (*_kern)(ins, p * n, n, out.data() + p * _spp * _otw->slot_bytes, 0);
+    });
+    _st->size_pool(*_st->txp(), "TX", _st->get_tx_rate(0) * double(_nchan), rate);
+}
+
 tx_streamer_impl::~tx_streamer_impl()
 {
     shutdown();
@@ -281,8 +304,10 @@ void tx_streamer_impl::shutdown()
             // keeps reading status until the session goes below)
             const auto dl = deadline_in(_drain_timeout);
             while (not(_ack_since_eob.load() or c.consumed.load() >= c.sent_words)
-                   and clk::now() < dl)
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                   and clk::now() < dl) {
+                _dpdk_tx->poll();
+                std::this_thread::sleep_for(std::chrono::microseconds(_inline ? 20 : 200));
+            }
         }
         try {
             _st->ctrl->call("stream_stop_tx 0");
@@ -346,7 +371,7 @@ void tx_streamer_impl::_print_stats()
         << pct(1.0) << "; fc_interval " << _w.fc_interval << " words = "
         << _w.fc_interval * slots_per_word / std::max(1.0, samps / wall) * 1e6 << " us at this rate");
     ZLOG_INFO("TX stats: events from the FPGA: " << _w.underflows << " underflow, " << _w.late
-              << " late, " << _w.seq_errors << " sequence, " << _w.acks << " burst ACK");
+              << " late, " << _w.seq_errors << " sequence, " << _w.acks << " burst ACK; losses in the first second: " << _stats.ev_cold);
     if (_stats.lead_n) {
         static const char* bins[8] = {"<0 (late)", "0-0.25", "0.25-0.5", "0.5-1", "1-2", "2-3", "3-4", ">=4"};
         std::string h;
@@ -476,10 +501,13 @@ void tx_streamer_impl::_on_status(const uint8_t* pay, uint32_t len)
         _ack_since_eob.store(true, std::memory_order_release);
     if (code == 0)
         return; // flow-control update only
-    if (_stats.on and code != uhd::async_metadata_t::EVENT_CODE_BURST_ACK and not _stats.events.empty())
+    if (_stats.on and code != uhd::async_metadata_t::EVENT_CODE_BURST_ACK and not _stats.events.empty()) {
+        if (clk::now() - _stats.first < std::chrono::seconds(1))
+            _stats.ev_cold++;
         _stats.events[_stats.ev_total++ % _stats.events.size()] =
             {clk::now(), code, tsf, c->consumed.load(), c->sent_words,
                 _bst_tsf.load(std::memory_order_relaxed), _bst_samps.load(std::memory_order_relaxed)};
+    }
     if (code == uhd::async_metadata_t::EVENT_CODE_UNDERFLOW
         or code == uhd::async_metadata_t::EVENT_CODE_UNDERFLOW_IN_PACKET
         or code == uhd::async_metadata_t::EVENT_CODE_TIME_ERROR) {
@@ -677,6 +705,17 @@ bool tx_streamer_impl::recv_async_msg(uhd::async_metadata_t& md, double timeout)
         }
         if (not _running.load() or clk::now() >= dl)
             return false;
+        if (_inline) {
+            // status arrives only when polled: send() does it while it runs,
+            // this thread once send() has been quiet for a ms
+            lk.unlock();
+            const int64_t now = clk::now().time_since_epoch().count();
+            if (now - _last_poll_ns.load(std::memory_order_relaxed) > 1000000)
+                _dpdk_tx->poll(true);
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+            lk.lock();
+            continue;
+        }
         _ev_waiters.fetch_add(1);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (_ev_rd.load(std::memory_order_relaxed) == _ev_wr.load(std::memory_order_acquire))
@@ -718,6 +757,7 @@ bool tx_streamer_impl::_wait_credit(size_t words, clk::time_point deadline)
     auto last_ping       = t0;
     const auto ping_from = std::chrono::microseconds(200), ping_every = std::chrono::microseconds(100);
     for (unsigned i = 1;; i++) {
+        _dpdk_tx->poll(); // inline only
         if (_have_credit(words)) {
             ok = true;
             break;
@@ -736,11 +776,13 @@ bool tx_streamer_impl::_wait_credit(size_t words, clk::time_point deadline)
         // workers inside their spin window, so the first packing after the
         // credit returns does not wait for them to wake
         if (pool and el >= ping_from and now - last_ping >= ping_every) {
-            pool->run(pool->workers(), &tx_streamer_impl::_noop, nullptr);
+            pool->run(pool->active() + 1, &tx_streamer_impl::_noop, nullptr);
             last_ping = now;
         }
         if (el < spin)
             cpu_relax();
+        else if (_nap_us > 0) // the FPGA's buffer is full: nothing is urgent
+            dpdk::nap(_nap_us);
         else if (el < yield)
             sched_yield();
         else
@@ -846,10 +888,10 @@ void tx_streamer_impl::_flush()
         maxn = std::max(maxn, _plan[i].n);
     }
     worker_pool* pool = _st->txp();
-    if (pool and samps * _nchan >= _st->par_min_slots) {
+    if (pool and pool->active() and samps * _nchan >= _st->par_min_slots) {
         // whole packets, or packets cut in pieces of >= 64 samples when the
         // batch has fewer packets than threads
-        const size_t parts = pool->workers() + 1;
+        const size_t parts = pool->active() + 1;
         size_t per         = total >= parts ? 1 : (parts + total - 1) / total;
         size_t chunk       = (maxn + per - 1) / per;
         chunk              = std::max<size_t>(64, (chunk + 63) / 64 * 64);
@@ -891,6 +933,8 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
     const uhd::tx_metadata_t& md,
     const double timeout)
 {
+    if (_pin)
+        dpdk::pin_streaming_thread();
     dpdk::register_thread(); // a per-thread mbuf cache for the packet allocations
     std::lock_guard<std::mutex> lock(_send_mutex);
     const auto ts0 = _stats.on ? clk::now() : clk::time_point{};
@@ -1157,6 +1201,11 @@ size_t tx_streamer_impl::send(const buffs_type& buffs,
         }
     }
     _flush();
+    if (_inline) {
+        if (not _in_burst)
+            _dpdk_tx->release_hold();
+        _last_poll_ns.store(clk::now().time_since_epoch().count(), std::memory_order_relaxed);
+    }
     return in_off;
 }
 

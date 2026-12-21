@@ -2,6 +2,8 @@
 // uhd_rfsoc -- helpers: strings, TCP control client, discovery, interfaces.
 //
 #include "rfsoc_common.hpp"
+#include "rfsoc_pool.hpp"
+#include <algorithm>
 #include <uhd/transport/if_addrs.hpp>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -241,7 +243,8 @@ ctrl_client::~ctrl_client()
         ::close(_fd);
 }
 
-std::string ctrl_client::_read_line(const std::string& cmd, double timeout_s)
+std::string ctrl_client::_read_line(
+    const std::string& cmd, double timeout_s, const idle_fn& idle)
 {
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -263,7 +266,9 @@ std::string ctrl_client::_read_line(const std::string& cmd, double timeout_s)
             throw uhd::io_error("rfsoc: timeout waiting for reply to '" + cmd + "'");
         }
         pollfd p{_fd, POLLIN, 0};
-        const int rc = ::poll(&p, 1, int(left));
+        if (idle)
+            idle();
+        const int rc = ::poll(&p, 1, idle ? 0 : int(left));
         if (rc < 0 and errno == EINTR)
             continue;
         if (rc <= 0)
@@ -279,7 +284,7 @@ std::string ctrl_client::_read_line(const std::string& cmd, double timeout_s)
     }
 }
 
-std::string ctrl_client::call(const std::string& line, double timeout_s)
+std::string ctrl_client::call(const std::string& line, double timeout_s, const idle_fn& idle)
 {
     const auto t_start = std::chrono::steady_clock::now();
     struct trace_t
@@ -308,7 +313,11 @@ std::string ctrl_client::call(const std::string& line, double timeout_s)
             }
         }
     } trace{this, line, t_start};
-    std::lock_guard<std::mutex> lock(_mutex);
+    std::unique_lock<std::mutex> lock(_mutex, std::defer_lock);
+    while (idle and not lock.try_lock())
+        idle();
+    if (not lock.owns_lock())
+        lock.lock();
     if (_broken)
         throw uhd::io_error("rfsoc: control connection is broken; recreate the device");
     const std::string msg = line + "\n";
@@ -323,7 +332,7 @@ std::string ctrl_client::call(const std::string& line, double timeout_s)
         }
         off += size_t(n);
     }
-    const std::string reply = _read_line(line, timeout_s < 0.0 ? _timeout : timeout_s);
+    const std::string reply = _read_line(line, timeout_s < 0.0 ? _timeout : timeout_s, idle);
     ZLOG_TRACE("ctrl> " << line << "  < " << reply);
     if (reply == "OK")
         return "";
@@ -335,9 +344,10 @@ std::string ctrl_client::call(const std::string& line, double timeout_s)
     throw uhd::runtime_error("rfsoc: malformed reply to '" + line + "': '" + reply + "'");
 }
 
-std::vector<std::string> ctrl_client::call_tokens(const std::string& line, double timeout_s)
+std::vector<std::string> ctrl_client::call_tokens(
+    const std::string& line, double timeout_s, const idle_fn& idle)
 {
-    return split(call(line, timeout_s), ' ', false);
+    return split(call(line, timeout_s, idle), ' ', false);
 }
 
 double ctrl_client::call_double(const std::string& line, double timeout_s)
@@ -704,6 +714,31 @@ local_iface dev_state::host_data_iface()
     _iface       = ifc;
     _iface_valid = true;
     return _iface;
+}
+
+double measure_rate(double slots, const std::function<void()>& fn)
+{
+    using clk     = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    double best   = 1e9; // the fastest pass: preemptions only add time
+    // the first ms lets the clock ramp up and the SIMD units wake
+    for (int i = 0; i < 8 or clk::now() - t0 < std::chrono::milliseconds(3); i++) {
+        const auto a = clk::now();
+        fn();
+        best = std::min(best, std::chrono::duration<double>(clk::now() - a).count());
+    }
+    return slots / std::max(best, 1e-9);
+}
+
+void dev_state::size_pool(worker_pool& p, const char* dir, double need, double one)
+{
+    // the calling thread converts too
+    const size_t threads = size_t(std::max(1.0, std::ceil(need * worker_headroom / one)));
+    p.set_active(threads - 1);
+    ZLOG_INFO(dir << " workers: " << need / 1e9 << " GS/s of slots, one thread converts " << one / 1e9
+                  << " GS/s from cache, headroom " << worker_headroom << " -> " << threads
+                  << " thread(s) = the application's + " << p.active() << " of " << p.workers()
+                  << " worker(s)");
 }
 
 } // namespace rfsoc

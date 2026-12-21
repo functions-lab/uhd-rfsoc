@@ -256,11 +256,32 @@ rx_streamer_impl::rx_streamer_impl(
             sinks.push_back(k.get());
             _dpdk_sinks.push_back(std::move(k));
         }
+        _inline  = dpdk::io_mode_of(_st->args) == dpdk::io_mode::in_line;
+        _nap_us  = dpdk::io_nap_us(_st->args);
+        _pin     = _inline and _st->args.get("app_cpus", "") != "all";
+        if (_st->auto_workers and _st->pool)
+            _size_pool();
         _dpdk_rx = dpdk::start_rx(_st->dpdk, ifc.ip, port_base, sinks);
     } catch (...) {
         shutdown();
         throw;
     }
+}
+
+void rx_streamer_impl::_size_pool()
+{
+    // this stream's kernel on one batch of scratch packets, in this thread
+    const size_t n = _spp / _nchan, pkts = 32;
+    std::vector<uint8_t> in(pkts * _spp * _otw->slot_bytes + 64, 0);
+    std::vector<std::vector<uint8_t>> out(_dev_chans.size(), std::vector<uint8_t>(pkts * n * 16 + 64, 0));
+    void* outs[kMaxChans] = {};
+    for (size_t i = 0; i < out.size(); i++)
+        outs[i] = out[i].data();
+    const double rate = measure_rate(double(pkts * _spp), [&] {
+        for (size_t p = 0; p < pkts; p++)
+            (*_kern)(in.data() + p * _spp * _otw->slot_bytes, 0, n, outs, p * n);
+    });
+    _st->size_pool(*_st->pool, "RX", _st->get_rx_rate(0) * double(_nchan), rate);
 }
 
 rx_streamer_impl::~rx_streamer_impl()
@@ -315,6 +336,11 @@ void rx_streamer_impl::shutdown()
         ZLOG_INFO("RX stats: the application did not call recv() for > 10 ms " << _gap10 << " times (> 50 ms "
                   << _gap50 << ", > 100 ms " << _gap100 << "); recv() calls > 10 ms: " << _call10
                   << (g.empty() ? std::string() : "; largest: " + g));
+        uint64_t at_stop = 0;
+        for (uint64_t i = 0; i < std::min<uint64_t>(_gaps_later, kGapAtKeep); i++)
+            at_stop += _pkts_seen - _gap_at[i] <= 16 ? 1 : 0;
+        ZLOG_INFO("RX stats: gaps in the samples: " << _gaps_cold << " in the first second, "
+                  << _gaps_later - at_stop << " later, " << at_stop << " in the last 16 packets (the stop)");
     }
     if (_recv_calls) {
         const double tot = double(_ns_recv) / 1e9;
@@ -410,6 +436,25 @@ void rx_streamer_impl::_wait(clk::time_point until, Pred pred)
             ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count());
         }
     } acc{_ns_wait, t0};
+    if (_inline) { // nobody else fills the rings
+        unsigned idle = 0;
+        while (_running.load(std::memory_order_relaxed)) {
+            const bool any = _dpdk_rx->poll();
+            if (pred())
+                return;
+            if (any) {
+                idle = 0;
+                continue;
+            }
+            if ((++idle & 15) == 0 and clk::now() >= until)
+                return;
+            if (_nap_us > 0 and idle > 1) // let packets gather: one wake-up for many
+                dpdk::nap(_nap_us);
+            else
+                cpu_relax();
+        }
+        return;
+    }
     for (int i = 0; i < 256; i++) {
         if (pred())
             return;
@@ -573,23 +618,34 @@ bool rx_streamer_impl::_fetch(wire& c, clk::time_point deadline, bool block)
                 p->pop();
                 continue;
             }
-            if (not c.gap_pending) {
-                c.gap_pending = true;
-                c.gap_tsf     = c.expected_tsf;
-            }
-            c.gaps++;
-            // what the gap looked like (the first few per stream): a missing
-            // packet, a burst boundary, or a reorder
-            if (_gap_logs < 4) {
-                _gap_logs++;
-                ZLOG_WARN("RX: gap: expected TSF " << c.expected_tsf << ", got " << s.tsf << " (+"
-                          << (s.tsf - c.expected_tsf) / std::max<uint64_t>(1, tps)
-                          << " samples/ch) on UDP port " << p->port << "; packet sob " << s.sob
-                          << " eob " << s.eob << " nsamps " << s.nsamps);
+            // the rest of an ended chain or burst is thrown away below: samples
+            // missing there were not asked for, so they are no loss
+            if (not c.discard_to_eob) {
+                if (not c.gap_pending) {
+                    c.gap_pending = true;
+                    c.gap_tsf     = c.expected_tsf;
+                }
+                c.gaps++;
+                if (_rx_stats) {
+                    if (clk::now() - _first_call < std::chrono::seconds(1))
+                        _gaps_cold++;
+                    else
+                        _gap_at[_gaps_later++ % kGapAtKeep] = _pkts_seen;
+                }
+                // what the gap looked like (the first few per stream): a missing
+                // packet, a burst boundary, or a reorder
+                if (_gap_logs < 4) {
+                    _gap_logs++;
+                    ZLOG_WARN("RX: gap: expected TSF " << c.expected_tsf << ", got " << s.tsf << " (+"
+                              << (s.tsf - c.expected_tsf) / std::max<uint64_t>(1, tps)
+                              << " samples/ch) on UDP port " << p->port << "; packet sob " << s.sob
+                              << " eob " << s.eob << " nsamps " << s.nsamps);
+                }
             }
         }
         c.expected_tsf   = s.tsf + uint64_t(s.nsamps) * tps;
         c.expected_valid = not s.eob;
+        _pkts_seen++;
 
         const bool pkt_sob = s.sob, pkt_eob = s.eob;
         if (pkt_sob) {
@@ -781,10 +837,10 @@ void rx_streamer_impl::_convert(const buffs_type& buffs)
             _job_outs[j] = buffs[j];
         const size_t total = _seg_samps;
         worker_pool* pool  = _st->pool.get();
-        if (pool and total * _nchan >= _st->par_min_slots) {
+        if (pool and pool->active() and total * _nchan >= _st->par_min_slots) {
             // disjoint output ranges, at least par_min_slots / 4 slots each,
             // in multiples of 64 samples
-            const size_t parts = pool->workers() + 1;
+            const size_t parts = pool->active() + 1;
             size_t chunk       = std::max((total + parts - 1) / parts,
                 std::max<size_t>(1, _st->par_min_slots / 4 / _nchan));
             chunk              = (chunk + 63) / 64 * 64;
@@ -813,6 +869,8 @@ size_t rx_streamer_impl::recv(const buffs_type& buffs,
     const double timeout,
     const bool one_packet)
 {
+    if (_pin)
+        dpdk::pin_streaming_thread();
     dpdk::register_thread(); // a per-thread mbuf cache for releasing slots
     if (_has_held.load()) { // a chain opened "now" is sent when it is read
         std::lock_guard<std::mutex> l(_burst_mutex);
@@ -826,6 +884,9 @@ size_t rx_streamer_impl::recv(const buffs_type& buffs,
     if (nsamps == 0)
         return 0;
     const auto t_call = clk::now();
+    if (_inline) // take what came since the last call off the NIC's short rings
+        for (int i = 0; i < 16 and _dpdk_rx->poll(); i++) {
+        }
     if (_rx_stats) {
         if (_recv_calls == 0)
             _first_call = t_call;
@@ -971,6 +1032,21 @@ void rx_streamer_impl::_resync_if_reloaded()
     _generation = g;
 }
 
+//! One stream command to the daemon. With io_mode=inline this thread keeps the
+//! NIC's short rings empty while it waits (~1 ms, longer than they last at the
+//! link rate): the rest of an ended num_more chain still arrives, and the new
+//! burst may before the reply does. recv() cannot do it: it may be this thread,
+//! or blocked on _burst_mutex.
+std::vector<std::string> rx_streamer_impl::_stream_cmd(const std::string& line)
+{
+    if (not _inline)
+        return _st->ctrl->call_tokens(line);
+    dpdk::register_thread();
+    for (int i = 0; i < 64 and _dpdk_rx->poll(); i++) {
+    }
+    return _st->ctrl->call_tokens(line, -1.0, [this] { _dpdk_rx->poll(); });
+}
+
 void rx_streamer_impl::issue_stream_cmd(const uhd::stream_cmd_t& cmd)
 {
     _resync_if_reloaded();
@@ -987,7 +1063,7 @@ void rx_streamer_impl::issue_stream_cmd(const uhd::stream_cmd_t& cmd)
     if (cmd.stream_mode == sc::STREAM_MODE_STOP_CONTINUOUS) {
         _held     = held_cmd{};
         _has_held = false;
-        _st->ctrl->call("stream_cmd 0 stop_cont 0 1 0");
+        _stream_cmd("stream_cmd 0 stop_cont 0 1 0");
         _w.pending.clear();
         _w.chain           = CH_NONE;
         _w.chain_end_valid = false;
@@ -1064,7 +1140,7 @@ void rx_streamer_impl::_issue_locked(
                        + (now ? "1" : "0") + " " + std::to_string(ticks);
     if (cont)
         line += " cont=1";
-    const auto rep    = _st->ctrl->call_tokens(line);
+    const auto rep    = _stream_cmd(line);
     const bool joined = cont and not rep.empty() and rep[0] == "cont";
     b.timed           = not now;
     b.start           = ticks;

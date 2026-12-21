@@ -24,6 +24,7 @@ criteria. `ADDR` defaults to the one board discovery finds.
 |---|---|
 | the link and the module work at all | `dpdk_rx_test.sh`: probe, `benchmark_rate` RX at 1.25 GS/s, a 100 M-sample bit-exact capture of the test pattern, a timed TX burst |
 | one rate, strictly | `bench_strict.sh <rx\|tx\|rxtx> <rate> [nchan] [cpu] [otw]`: one `benchmark_rate` run that passes only with zero errors and >= 99 % of the samples |
+| how few CPUs carry a duplex stream | `core_sweep.py`: `benchmark_rate` on CPU layouts made from this host's topology (default, full-rate duplex, `io_mode=inline` ...): CPUs given, CPU time used, losses after the first second |
 | every stock UHD example | `uhd_examples_hw.sh`: the C++, C API and Python examples, unmodified |
 | the whole project | `oracle.sh` (below) |
 

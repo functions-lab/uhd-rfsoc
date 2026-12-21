@@ -240,6 +240,7 @@ private:
     //! release their ring slots
     void _convert(const buffs_type& buffs);
     static void _task(void* ctx, size_t t);
+    void _size_pool(); //!< rx_workers=auto
     template <typename Pred>
     void _wait(std::chrono::steady_clock::time_point until, Pred pred);
 
@@ -284,6 +285,15 @@ private:
     // the lcores fill the port rings through these
     std::vector<std::unique_ptr<dpdk_sink>> _dpdk_sinks;
     std::unique_ptr<dpdk::rx_session> _dpdk_rx;
+    std::vector<std::string> _stream_cmd(const std::string& line);
+    uint64_t _gaps_cold = 0, _gaps_later = 0; // rx stats: cold start vs sustained
+    //! rx stats: packets delivered before each of the last kGapAtKeep gaps, to
+    //! tell a gap at the stop of the stream (its last packets) from a loss
+    static constexpr size_t kGapAtKeep = 16;
+    uint64_t _gap_at[kGapAtKeep] = {}, _pkts_seen = 0;
+    bool _pin      = false; // inline: each streaming thread gets its own CPU
+    bool _inline   = false; // io_mode=inline: recv() polls the NIC itself
+    double _nap_us = 0;     // io_nap_us
     std::atomic<bool> _running{true};
     bool _shut      = false;
     bool _streaming = false;

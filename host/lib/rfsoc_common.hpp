@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -80,12 +81,17 @@ public:
     //! stripped). Throws uhd::runtime_error on "ERR ..." and uhd::io_error on
     //! a broken connection or timeout. Thread-safe.
     //! timeout_s < 0: the client's default (ctrl_timeout).
-    std::string call(const std::string& line, double timeout_s = -1.0);
-    std::vector<std::string> call_tokens(const std::string& line, double timeout_s = -1.0);
+    //! idle: called over and over while waiting (the wait spins then); what
+    //! the calling thread must keep doing meanwhile. It must not throw.
+    using idle_fn = std::function<void()>;
+    std::string call(
+        const std::string& line, double timeout_s = -1.0, const idle_fn& idle = idle_fn());
+    std::vector<std::string> call_tokens(
+        const std::string& line, double timeout_s = -1.0, const idle_fn& idle = idle_fn());
     double call_double(const std::string& line, double timeout_s = -1.0);
 
 private:
-    std::string _read_line(const std::string& cmd, double timeout_s);
+    std::string _read_line(const std::string& cmd, double timeout_s, const idle_fn& idle);
     //! UHD_RFSOC_CTRL_TRACE=1: every request timed (incl. the wait for the
     //! connection's mutex), a log line for each one slower than 5 ms with the
     //! calling thread's name, and per command the count, total and maximum at
@@ -127,6 +133,9 @@ class port; // rfsoc_dpdk.hpp: the DPDK data plane
 }
 class worker_pool; // rfsoc_pool.hpp
 
+//! slots per second of fn(), which converts `slots` of them, in this thread
+double measure_rate(double slots, const std::function<void()>& fn);
+
 // ---- state shared by device and streamers ---------------------------------
 //! Streamers keep a shared_ptr to this, so they stay valid even if the user
 //! drops the device before the streamer.
@@ -151,6 +160,11 @@ struct dev_state
     //! a recv()/send() call with at least this many wire slots of work is
     //! split across the pool (device arg par_min_slots)
     size_t par_min_slots = 16384;
+    //! rx_workers=auto: each streamer sets how many workers of its pool take
+    //! part, from its rate and the speed of its own kernel on this CPU
+    bool auto_workers      = false;
+    double worker_headroom = 2.0; // worker_headroom=
+    void size_pool(worker_pool& p, const char* dir, double slots_per_s, double kernel_slots_per_s);
     std::string serial;
     //! ticks per second of the LOADED build (Protocol §4/§8: info tick_rate=,
     //! also the 2nd token of the set_channels / set_rx_rate replies); a rate

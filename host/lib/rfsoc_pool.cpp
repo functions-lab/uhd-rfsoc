@@ -7,6 +7,7 @@
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <ctime>
@@ -42,6 +43,7 @@ void futex_wake_all(std::atomic<uint32_t>* w)
 worker_pool::worker_pool(const std::vector<int>& cpus, double spin_us)
     : _spin_ns(uint64_t(spin_us > 0 ? spin_us * 1000.0 : 0.0)), _cpus(cpus)
 {
+    _active = uint32_t(cpus.size());
     for (size_t i = 0; i < cpus.size(); i++)
         _threads.emplace_back([this, i, c = cpus[i]] { _worker(i, c); });
 }
@@ -51,13 +53,24 @@ worker_pool::~worker_pool()
     _stop.store(true);
     _wake.fetch_add(1);
     futex_wake_all(&_wake);
+    _active.fetch_add(1);
+    futex_wake_all(&_active);
     for (auto& t : _threads)
         t.join();
 }
 
+void worker_pool::set_active(size_t n)
+{
+    _active.store(uint32_t(std::min(n, _threads.size())));
+    futex_wake_all(&_active);
+    _wake.fetch_add(1); // one that sleeps as active re-checks
+    futex_wake_all(&_wake);
+}
+
 std::string worker_pool::desc() const
 {
-    std::string s = std::to_string(_threads.size()) + " worker(s)";
+    std::string s = (active() < _threads.size() ? std::to_string(active()) + " of " : std::string())
+                    + std::to_string(_threads.size()) + " worker(s)";
     std::string c;
     for (int x : _cpus)
         c += (c.empty() ? "" : ",") + (x < 0 ? std::string("*") : std::to_string(x));
@@ -77,6 +90,12 @@ void worker_pool::_worker(size_t idx, int cpu)
     }
     uint32_t seen = _gen(_state.load(std::memory_order_acquire));
     while (not _stop.load(std::memory_order_relaxed)) {
+        const uint32_t act = _active.load();
+        if (idx >= act) { // parked (set_active)
+            futex_wait(&_active, act, 1000000000L);
+            seen = _gen(_state.load(std::memory_order_acquire));
+            continue;
+        }
         // wait for a new generation: spin, then sleep on the futex
         uint64_t t0 = now_ns();
         for (unsigned i = 1; _gen(_state.load(std::memory_order_acquire)) == seen; i++) {
@@ -86,6 +105,8 @@ void worker_pool::_worker(size_t idx, int cpu)
                 relax();
                 continue;
             }
+            if (idx >= _active.load(std::memory_order_relaxed))
+                break; // parked meanwhile
             if (now_ns() - t0 < _spin_ns)
                 continue;
             const uint32_t w = _wake.load();
@@ -95,6 +116,8 @@ void worker_pool::_worker(size_t idx, int cpu)
             _sleepers.fetch_sub(1);
             t0 = 0; // a timeout sleeps again at once; new work leaves the loop
         }
+        if (idx >= _active.load(std::memory_order_relaxed))
+            continue;
         // claim tasks
         while (true) {
             const uint64_t s = _state.fetch_add(1, std::memory_order_acq_rel);
@@ -113,7 +136,7 @@ void worker_pool::run(size_t ntasks, task_fn fn, void* ctx)
     if (ntasks == 0)
         return;
     std::unique_lock<std::mutex> lk(_busy, std::defer_lock);
-    if (_threads.empty() or ntasks < 2 or ntasks > 0xFFFF or not lk.try_lock()) {
+    if (active() == 0 or ntasks < 2 or ntasks > 0xFFFF or not lk.try_lock()) {
         _inl.fetch_add(1, std::memory_order_relaxed);
         for (size_t t = 0; t < ntasks; t++)
             fn(ctx, t);

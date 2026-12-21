@@ -90,6 +90,9 @@ void free_rx_mbufs_raw(void* const* mbufs, size_t n);
 //! taking the pool's lock every time (recv()/send() call it; unregistered when
 //! the thread exits).
 void register_thread();
+//! io_mode=inline: give the calling thread, which polls from now on, a CPU of
+//! its own among those it may use (once per thread)
+void pin_streaming_thread();
 
 //! One DPDK ethdev, opened by every device. The EAL is initialised
 //! once per process on the first open; the port is configured and started
@@ -98,6 +101,21 @@ void register_thread();
 //! (device destruction). It is closed, and the EAL cleaned up, at process exit.
 class port;
 using port_sptr = std::shared_ptr<port>;
+
+//! Who polls the NIC (device arg io_mode=):
+//!   split   one lcore for RX, one for TX and the TX status queue (default)
+//!   shared  one lcore for all of it (dpdk_rx_cores' first CPU)
+//!   inline  no lcore: recv() polls the RX queues, send() the TX side, in the
+//!           application's threads. An application that pauses stops the
+//!           polling: the NIC's RX descriptors (dpdk_rxd) and the FPGA's TX
+//!           buffer are then all the slack there is.
+enum class io_mode { split, shared, in_line };
+io_mode io_mode_of(const uhd::device_addr_t& args);
+//! io_nap_us=: nap this long once a poller has found nothing for a while
+//! (0 = the default behaviour: poll on, nap only after ms of silence)
+double io_nap_us(const uhd::device_addr_t& args);
+//! sleep about us microseconds (the thread's timer slack is cut to 1 us)
+void nap(double us);
 
 //! Initialise the EAL (first call only) and find the port. `ifc` is the host
 //! data interface (its PCI device is the default port); `mtu` the largest
@@ -139,6 +157,10 @@ class rx_session
 {
 public:
     virtual ~rx_session() = default;
+    //! io_mode=inline: poll every queue once; true if a packet came. Any
+    //! thread; false at once while another one polls. Does nothing in the
+    //! other modes.
+    virtual bool poll() = 0;
 };
 std::unique_ptr<rx_session> start_rx(const port_sptr& p,
     const std::string& host_ip,
@@ -208,6 +230,13 @@ public:
     //! the lcore's released count restarts at 0. consumed == nullptr: off.
     virtual void set_credit(const std::atomic<uint64_t>* consumed, uint64_t buf_words,
         size_t max_pkts, size_t hdr_bytes, size_t word_bytes) = 0;
+    //! io_mode=inline: one round of the TX side (status queue, then whatever
+    //! is queued). Any thread; with only_if_free it returns at once when
+    //! another thread is polling. Does nothing in the other modes.
+    virtual void poll(bool only_if_free = false) = 0;
+    //! io_mode=inline: the burst is complete, do not hold its packets for a
+    //! prefill that will not come (nobody polls once send() has returned)
+    virtual void release_hold() = 0;
     //! packets the lcore may hold beyond the FPGA credit (its FIFO, < the
     //! spare mbufs of the TX pool)
     static constexpr size_t kMaxHostQueuePkts = 2048;
