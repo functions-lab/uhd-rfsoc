@@ -55,6 +55,27 @@ class ClockSource(unittest.TestCase):
             clock_plan(os.path.join(XRFCLK, "ZCU216"), lmx_out=2500.0, pl_clk=300.0, source="gps")
 
 
+class SharedTileClock(unittest.TestCase):
+    """The reference one DAC tile forwards to every tile (Gen3 builds, Protocol 8a)."""
+
+    def test_plans(self):
+        for board in ("ZCU216", "ZCU208", "RFSoC4x2"):
+            d = os.path.join(XRFCLK, board)
+            for ref, pl, want in ((500.0, 300.0, "LMX2594_250.0_500.0.txt"),
+                                  (600.0, 300.0, "LMX2594_250.0_600.0.txt"),
+                                  (491.52, 122.88, "LMX2594_245.76_491.52.txt")):
+                for src in ("internal", "external"):
+                    k, x = clock_plan(d, lmx_out=ref, pl_clk=pl, source=src)
+                    self.assertEqual(x.file, want)
+                    x.read_registers()
+                    r = {v >> 16: v & 0xFFFF for v in x.reg}
+                    self.assertEqual(len(r), 113)
+                    self.assertEqual(r[42] << 16 | r[43], 0)          # PLL_NUM: integer N
+                    n, rdiv = (r[34] & 7) << 16 | r[36], r[11] >> 4 & 0xFF
+                    chdiv = {0: 2, 1: 4, 2: 6, 3: 8, 4: 12, 5: 16}[r[75] >> 6 & 0x1F]
+                    self.assertAlmostEqual(x.freq_in / rdiv * n / chdiv, ref, places=6)
+
+
 class NewBoardPlans(unittest.TestCase):
     def test_zcu208_plans(self):
         d = os.path.join(XRFCLK, "ZCU208")

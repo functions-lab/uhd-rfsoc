@@ -117,6 +117,10 @@ class Geometry:
         self.adc_pll = {t: self._bool(f"C_ADC{t}_PLL_Enable") for t in adc_tiles}
         self.dac_pll = {t: self._bool(f"C_DAC{t}_PLL_Enable") for t in dac_tiles}
         self.adc_fabric = {t: self._float(f"C_ADC{t}_Fabric_Freq") for t in adc_tiles}
+        # ADC tiles clocked by an RF-DAC tile (Clock_Source 4..7: PG269 "PLL
+        # Reference Clock Forwarding (Gen 3/DFE)", a mixed tile group sourced
+        # by a DAC tile): a DAC tile reset (MTS) stops their clock as well
+        self.adc_clk_from_dac = sorted(t for t in adc_tiles if self._clk_src(f"C_ADC{t}_Clock_Source") >= 4)
         self.dac_fabric = {t: self._float(f"C_DAC{t}_Fabric_Freq") for t in dac_tiles}
         # the RFDC generation (C_IP_Type: 0 Gen1, 1 Gen2, 2 Gen3; absent:
         # an older .hwh, Gen3). DAC VOP is Gen3 only: a Gen1 IP reports
@@ -147,6 +151,12 @@ class Geometry:
 
     def _float(self, k):
         return float(self._raw(k))
+
+    def _clk_src(self, k):
+        try:
+            return int(float(self._raw(k)))
+        except (KeyError, ValueError):
+            return -1
 
     def check(self) -> List[str]:
         """Consistency of the compiled design. Returns a list of problems."""
@@ -1355,6 +1365,22 @@ class HwBackend(Backend):
         t, b = self.tx_chans[ch]
         return self.my.dac_tiles[t], b, self.my.dac_tiles[t].blocks[b]
 
+    def _restart_adc_tiles(self, timeout_s: float = 2.0) -> None:
+        """StartUp every ADC tile that takes its clock from a DAC tile and
+        wait for its power-on state machine to finish (state 15)."""
+        masked = set(self.board.masked_tiles)
+        tiles = [t for t in self.geo.adc_clk_from_dac if t not in masked]
+        for t in tiles:
+            self.my.adc_tiles[t].StartUp()
+        end = time.monotonic() + timeout_s
+        st = {}
+        while time.monotonic() < end:
+            st = {t: int(self.my.rfdc_status.get_adc_tile_state(t)) for t in tiles}
+            if all(v == TILE_STATE_DONE for v in st.values()):
+                return
+            time.sleep(0.01)
+        raise RuntimeError(f"ADC tiles on the DAC tile clock did not restart: states {st}")
+
     def _mts_lock(self, attempts: int = MTS_ATTEMPTS, after_clkwiz_reset=None,
                   after_dac_reset=None) -> Dict[str, object]:
         """Multi-tile sync of every DAC and ADC tile (rfsoc_lib MyMTS.init():
@@ -1366,6 +1392,16 @@ class HwBackend(Backend):
         the board's tile masks and reference tiles (Board.mts_tiles,
         mts_ref_tile; mts_adc_tiles, mts_adc_ref_tile)."""
         from rfsoc_lib.mts import MyMTS
+        if self.geo.adc_clk_from_dac:
+            # the DAC tile reset inside MTS also stopped the ADC tiles' clock
+            # (shared tile clock from a DAC tile): restart them on it before
+            # the ADC side syncs
+            after_dac = after_dac_reset
+
+            def after_dac_reset():
+                if after_dac is not None:
+                    after_dac()
+                self._restart_adc_tiles()
         mts = MyMTS(self.ol.rfdc.usp_rf_data_converter, self.ol,
                     tiles=self.board.mts_tiles, ref_tile=self.board.mts_ref_tile,
                     adc_tiles=self.board.mts_adc_tiles,

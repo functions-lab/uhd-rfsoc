@@ -42,10 +42,9 @@ the same 8A34001 at the same I2C address (fpga/boards/zcu208/AGENTS.md); the
 RFSoC 4x2's is a Si570 at 156.25 MHz from power-up (Board.gt_refclk "si570":
 left alone).
 
-MTS: the tiles synchronised and the reference tile are the tile that takes
-the board's converter clock and distributes it (ZCU216: tile 1 for both; RFSoC
-4x2: tile 2; ZCU208: ADC tile 1 = 225, DAC tile 2 = 230, the CLK104's two
-inputs), per converter kind when they differ (mts_adc_tiles,
+MTS: the tiles synchronised and the reference tile, a tile the board's
+converter clock reaches (ZCU216: tile 1 for both; RFSoC 4x2: tile 2; ZCU208:
+ADC tile 1 = 225, DAC tile 2 = 230, the CLK104's two inputs), per converter kind when they differ (mts_adc_tiles,
 mts_adc_ref_tile).
 """
 from __future__ import annotations
