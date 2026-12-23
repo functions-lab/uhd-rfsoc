@@ -98,6 +98,6 @@ documentation: |-
     outputs to RFSoC Waterfall View for scrolling waterfalls.
 
     Needs librfsoc_waterfall.so (cmake -S rfsoc_spectrogram -B rfsoc_spectrogram/build)
-    and the directory on PYTHONPATH (host/gnuradio/run_waterfall.sh does both).
+    and the directory on PYTHONPATH (host/gnuradio/run.sh does both).
 
 file_format: 1

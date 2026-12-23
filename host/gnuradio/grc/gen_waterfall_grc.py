@@ -10,7 +10,7 @@ them; the axes (rfsoc_waterfall_view.py) have 1-2-5 ticks that follow the plot
 size, offset from the centre along the bottom, the RF frequency along the top,
 time on y.
 
-    host/gnuradio/gen_waterfall_grc.py          # rewrites the five files
+    host/gnuradio/grc/gen_waterfall_grc.py      # rewrites the five files
 
 The .grc files are the sources users open in GNU Radio Companion; this script
 only keeps the five consistent.
@@ -199,7 +199,7 @@ _Dumper.add_representer(str, _str)
 
 if __name__ == "__main__":
     for n in PLAN:
-        path = os.path.join(HERE, "grc", f"waterfall_{n}ch.grc")
+        path = os.path.join(HERE, f"waterfall_{n}ch.grc")
         with open(path, "w") as f:
             yaml.dump(flowgraph(n), f, Dumper=_Dumper, sort_keys=False, default_flow_style=False,
                       width=100)

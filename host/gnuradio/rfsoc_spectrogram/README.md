@@ -6,9 +6,14 @@ power, average or peak-hold; one spectrum line per channel and line period
 goes to a display. The samples bypass GNU Radio, whose UHD source cannot carry
 2.5 GS/s (measured: ~700 MS/s at 1 channel, ~275 MS/s at 4, ~40 MS/s at 16).
 
+![4-channel GPU waterfall in the Qt window](waterfall_4ch_live.gif)
+
+*Four channels at 625 MS/s each, centred at 915 MHz. During this 10 s recording
+the GPU pipeline dropped 8 batches, at most 1.7 ms of samples.*
+
 ```sh
-host/gnuradio/run_waterfall.sh 4 --addr <board-ip>        # Qt window (grc/waterfall_<N>ch.grc)
-host/gnuradio/run_waterfall_web.sh 4 --addr <board-ip>    # browser: http://127.0.0.1:8080
+host/gnuradio/run.sh waterfall 4 --addr <board-ip>        # Qt window (grc/waterfall_<N>ch.grc)
+host/gnuradio/run.sh waterfall-web 4 --addr <board-ip>    # browser: http://127.0.0.1:8080
 ```
 
 `--sim 1` runs a synthetic source without a board. Options: `-r` rate, `-f`
@@ -31,6 +36,9 @@ Axes: x is the offset from the RF centre (bottom) and the RF frequency (top),
 y is time with 0 for the newest line; 1-2-5 ticks that follow the plot size,
 units scaled to the span. A line averages 8192 FFT frames (5-50 lines/s), so
 the time span follows the bandwidth.
+
+The status line counts lost samples since the start: "UHD overflows" were lost
+before the host, "dropped batches" reached it but the GPU was too slow.
 
 Measured (GB10 GPU, ZCU216, 4096-point FFT, 50 % overlap, sc16): 0 UHD
 overflows at 2.5 GS/s aggregate for 1-16 channels, GPU 17-20 % of real time.
